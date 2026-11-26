@@ -2006,6 +2006,40 @@ def _cleanup_stale_tmp(folder: Path) -> None:
                 pass
 
 
+#: 打补丁前自动静默清理的残留模式（拼在 `asar.name` 之后）。
+#: **刻意不含**当前在用的 `.bak` 与 `*-patch.json` sidecar——它们承载 `--revert`
+#: 所需的原始字节与绝对偏移，删掉就等于让用户永久失去还原能力。上游 0.6.23 的清理
+#: 列表包含 `.slider-patch.json` / `.width-patch.json`；本 fork 保留滑条与弹窗加宽，
+#: 因此这两个模式**不能**照搬，否则每次打补丁都会把这两项的还原记录清空。
+AUTO_PRUNE_PATTERNS = ("*.stale-*", "*.tps-tmp", ".*.tmp")
+
+
+def _auto_prune_stale(asar: Path) -> int:
+    """打补丁前顺手清理失效归档（升级前的旧版本整包）与临时文件残留，返回回收字节数。
+
+    客户端每次升级都会把旧版本的 `.bak` 归档成 `.stale-<时间戳>`，长期不清理会在
+    安装目录堆出几百兆。这里只删「确定已作废」的文件，且失败一律吞掉——它只是打扫，
+    不该因为某个文件被占用就中断补丁流程。
+    """
+    freed = 0
+    try:
+        for pat in (f"{asar.name}{suffix}" for suffix in AUTO_PRUNE_PATTERNS):
+            for p in asar.parent.glob(pat):
+                if not p.is_file():
+                    continue
+                try:
+                    size = p.stat().st_size
+                    p.unlink()
+                    freed += size
+                except OSError:
+                    pass
+    except Exception:
+        return freed
+    if freed:
+        print(f"[·] 已静默清理失效归档与临时残留，回收 {freed / 1048576:.1f} MB")
+    return freed
+
+
 def _refresh_chart_sidecar(asar: Path) -> None:
     """asar 重打包后数据区整体位移：字节级补丁（chart/width）记录里的绝对 offset 与
     asar_size 指纹都要重定位；重打包级补丁（tps/slider/puller）的 sidecar 只记 asar_size，
@@ -3316,6 +3350,10 @@ def main() -> int:
             return 1
         version = asar_version(asars[0])
         print(f"=== 客户端版本 {version or '未知'} | 目标 {len(asars)} 处 | 模式：{mode} ===")
+        # 只读模式（--check / --dry-run）不落盘，连打扫也不做，避免体检悄悄改动安装目录。
+        if not args.check and not args.dry_run:
+            for a in asars:
+                _auto_prune_stale(a)
 
         steps = [
             (args.usage_chart, "用量页去截断补丁",

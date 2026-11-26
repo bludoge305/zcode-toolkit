@@ -5,7 +5,7 @@
 → 重启 ZCode → 记录日志后退出。日志: scripts/_apply_after_exit.log
 
 两种调用方式：
-  1) 无参数（本地计划任务）：应用 档位配置 + TPS 状态栏 + 滑条 + 拉取按钮（见 DEFAULT_TASKS）
+  1) 无参数（本地计划任务）：应用 用量图 + 弹窗加宽 + TPS 状态栏 + 滑条 + 增强提示词 + 拉取按钮 + 更新镜像（见 DEFAULT_TASKS）
   2) `--want=<键>=on|off`（插件 sync.py 传入，可多个）：只处理指定开关，off 走 --revert
 
 取消方式: schtasks /Delete /TN ZCodePatchApply /F（并删除本脚本）
@@ -169,7 +169,6 @@ PATCH_ARGS = {
 }
 # 未收到 --want 时的默认动作（本地计划任务用）：全量补丁按序全部应用
 DEFAULT_TASKS = [
-    ["--reasoning-config"],
     ["--usage-chart"],
     ["--model-width"],
     ["--tps-footer"],

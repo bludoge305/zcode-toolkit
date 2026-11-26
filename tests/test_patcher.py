@@ -434,6 +434,56 @@ class TestPrune(TempCase):
         self.assertTrue((self.tmp / "app.asar.123.tmp").exists())
 
 
+class TestAutoPruneStale(TempCase):
+    """打补丁前的自动清理：只打扫作废归档，绝不碰 --revert 还需要的备份与 sidecar。
+
+    上游 0.6.23 的同类逻辑把 `.slider-patch.json` / `.width-patch.json` 也列进清理名单。
+    本 fork 保留滑条与弹窗加宽两项，照搬就会在**每次打补丁时**清空它们的还原记录——
+    用户再也无法 `--revert`，而且没有任何报错。这组用例把这条边界钉死。
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.asar = self.tmp / "app.asar"
+        build_asar(self.asar, {"a.js": b"aaaa"})
+        self.must_go = ("app.asar.puller.bak.stale-20260101-000000",
+                        "app.asar.tps.bak.meta.json.stale-20260101-000000",
+                        "app.asar.123.tmp", "app.asar.tps-tmp")
+        self.must_stay = ("app.asar.tps.bak", "app.asar.slider.bak",
+                          "app.asar.tps-patch.json", "app.asar.slider-patch.json",
+                          "app.asar.width-patch.json", "app.asar.chart-patch.json",
+                          "unrelated.txt", "app.asar")
+        for name in self.must_go + self.must_stay:
+            if name != "app.asar":
+                (self.tmp / name).write_bytes(b"x" * 10)
+
+    def names(self):
+        return {p.name for p in self.tmp.iterdir()}
+
+    def test_only_archives_and_temps_are_removed(self):
+        freed = quiet(zp._auto_prune_stale, self.asar)
+        left = self.names()
+        for gone in self.must_go:
+            self.assertNotIn(gone, left, f"{gone} 是作废残留，应被自动清理")
+        for keep in self.must_stay:
+            self.assertIn(keep, left,
+                          f"{keep} 承载 --revert 所需的原始字节或记录，绝不能自动删除")
+        self.assertGreater(freed, 0, "应报告回收的字节数")
+
+    def test_is_idempotent_and_never_raises_on_missing(self):
+        quiet(zp._auto_prune_stale, self.asar)
+        again = quiet(zp._auto_prune_stale, self.asar)
+        self.assertEqual(again, 0, "没有残留可清理时应返回 0，不该报错")
+
+    def test_auto_prune_patterns_exclude_live_sidecars(self):
+        """把「不许删」写成对常量本身的断言：以后有人加模式时会被这条挡住。"""
+        joined = " ".join(zp.AUTO_PRUNE_PATTERNS)
+        for forbidden in ("-patch.json", ".bak"):
+            self.assertNotIn(forbidden, joined,
+                             f"AUTO_PRUNE_PATTERNS 不能包含 {forbidden}，"
+                             "否则 --revert 会因为没有备份/记录而失败")
+
+
 class TestReplaceWithRetry(TempCase):
     """Windows 上 os.replace 会遇到杀软/索引器的瞬时占用（WinError 5 / 32）。
 
@@ -2331,6 +2381,39 @@ class TestAutoInject(unittest.TestCase):
         import apply_after_exit as aae
         self.assertEqual({k for k, _a, _r in self.sync.PATCHES} - set(aae.PATCH_ARGS),
                          set(), "apply_after_exit.PATCH_ARGS 漏了开关，退出后看护会静默忽略它")
+
+    def test_default_tasks_only_use_live_cli_options(self):
+        """DEFAULT_TASKS 里每个参数都必须是 zcode_patcher.py 真实存在的选项。
+
+        这条是 0.6.44 修掉的真实故障的回归锁：功能模块被移除后，DEFAULT_TASKS 里
+        仍留着 `--reasoning-config`。计划任务（无 --want）走默认任务时，该参数被
+        argparse 拒绝（exit=2），于是每轮退出都记一项失败，`keep_wants` 又把 want
+        留下，看护会永远重试一个不可能成功的任务。
+        """
+        import apply_after_exit as aae
+        r = subprocess.run([sys.executable, str(zp.__file__), "--help"],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        dead = [a for args in aae.DEFAULT_TASKS for a in args
+                if a.startswith("--") and a not in r.stdout]
+        self.assertEqual(dead, [],
+                         f"DEFAULT_TASKS 里这些参数已不是有效选项，计划任务会一直失败：{dead}")
+
+    def test_default_tasks_cover_every_registered_switch(self):
+        """默认任务应当把所有开关都打开，别让某个补丁只在「显式 --want」时才生效。
+
+        字符串型开关（display_name）是唯一例外：它没有「开/关」语义，无值执行等于
+        **强制写回 ZCodium**。放进默认任务会在每次计划运行时把用户改的名字重置掉，
+        所以它必须只由显式 `--want=display_name=<名字>` 触发。
+        """
+        import apply_after_exit as aae
+        covered = {a for args in aae.DEFAULT_TASKS for a in args}
+        expected = {args[0] for key, args, _r in self.sync.PATCHES
+                    if key not in aae.STRING_KEYS}
+        missing = expected - covered
+        self.assertEqual(missing, set(), f"默认任务漏了这些补丁：{missing}")
+        # 例外必须真的是已注册开关：否则 STRING_KEYS 改名后本条会静默放过一个漏项。
+        self.assertLessEqual(aae.STRING_KEYS, {k for k, _a, _r in self.sync.PATCHES})
 
     def test_watchdog_batch_tasks_merges_repack_invocations(self):
         """看护必须将同方向的补丁参数合并为批量调用，避免多次解包/重打包 asar 导致 20s+ 耗时。"""

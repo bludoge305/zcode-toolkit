@@ -11,6 +11,35 @@
 
 ## 本 fork 维护线（2026-10）
 
+### 0.6.44 — 打补丁前自动清理失效归档 + 修好看护默认任务里的死参数
+
+两处改动，都不改变任何已有功能的行为。
+
+**一、打补丁前静默清理失效归档**（移植自上游 0.6.23 的 `_auto_prune_stale` 思路，
+但清理名单不同）。客户端每次升级都会把旧版本的 `.bak` 归档成 `.stale-<时间戳>`，
+长期不清理会在安装目录堆出几百兆。现在每次真正写入前（`--check` / `--dry-run` 不触发）
+顺手清掉 `*.stale-*`、`*.tps-tmp`、`.*.tmp`。
+
+**与上游的关键差异**：上游 0.6.23 的清理名单还包含 `.slider-patch.json` 与
+`.width-patch.json`。本 fork 保留「思考强度滑条」与「模型弹窗加宽」两项，这两个
+sidecar 承载 `--revert` 所需的原始字节与绝对偏移——照搬上游就会在每次打补丁时
+把这两项的还原记录清空，用户再也无法还原且没有任何报错。因此本 fork 的
+`AUTO_PRUNE_PATTERNS` **只含作废归档与临时文件**，并由
+`test_auto_prune_patterns_exclude_live_sidecars` 锁死这条边界。
+
+**二、修好看护默认任务里的死参数**。0.6.40 移除思考档位模块时，漏掉了
+`apply_after_exit.py` 里 `DEFAULT_TASKS` 的 `["--reasoning-config"]`。计划任务
+（无 `--want`）走默认任务时，该参数被 argparse 拒绝（exit=2），于是每轮退出都记
+一项失败；而 0.6.39 引入的 `keep_wants` 又会保留 want 文件，导致看护反复重试一个
+**不可能成功**的任务。现已删除该行，并新增两条回归锁：
+`test_default_tasks_only_use_live_cli_options`（默认任务里每个参数都必须是真实选项）
+与 `test_default_tasks_cover_every_registered_switch`（默认任务要覆盖所有已注册开关，
+字符串型 `display_name` 除外——它无值执行等于强制写回 ZCodium，只应由显式
+`--want=display_name=<名字>` 触发）。
+
+**验证**：290 项测试全绿（基线 270 + 新增 20）；自动清理在临时 asar 目录上实测
+「删作废归档、留全部 `.bak` 与 sidecar、重复执行返回 0 且不报错」。
+
 ### 0.6.43 — 修复镜像补丁在 1.19.0 上被拒绝写入
 
 **现象**：0.6.42 的「更新下载镜像」在 ZCodium 1.19.0 上从未生效。看护日志明确写着
