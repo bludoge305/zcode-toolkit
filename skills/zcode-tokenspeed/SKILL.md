@@ -1,6 +1,6 @@
 ---
 name: zcode-tokenspeed
-description: "[仅手动调用，禁止自动触发] ZCodium / ZCode 客户端本地补丁注入工具：①用量页去截断（趋势图/饼图全量）②模型弹窗加宽 ③TPS 状态栏（输入框统计条：本轮指标+会话累计）④思考强度吸附滑条 ⑤增强提示词按钮（一键润色输入框草稿，右键可选润色所用模型）⑥设置页一键模型拉取按钮 ⑦品牌名替换（改界面显示名，无参写回 ZCodium）。全部幂等、可 --check、可 --revert 精确还原。只有当用户明确要求执行本 skill、或明确点名「zcode-tokenspeed」时才加载；用户只是泛泛提到用量图、状态栏、补丁等话题时，一律不要自动触发本 skill。"
+description: "[仅手动调用，禁止自动触发] ZCodium / ZCode 客户端本地补丁注入工具：①用量页去截断（趋势图/饼图全量）②模型弹窗加宽 ③TPS 状态栏（输入框统计条：本轮指标+会话累计）④思考强度吸附滑条 ⑤增强提示词按钮（一键润色输入框草稿，右键可选润色所用模型）⑥设置页一键模型拉取按钮 ⑦品牌名替换（改界面显示名，无参写回 ZCodium）⑧更新下载镜像（GitHub 更新链接统一走 gh-proxy.com）。全部幂等、可 --check、可 --revert 精确还原。只有当用户明确要求执行本 skill、或明确点名「zcode-tokenspeed」时才加载；用户只是泛泛提到用量图、状态栏、补丁等话题时，一律不要自动触发本 skill。"
 
 ---
 
@@ -8,7 +8,7 @@ description: "[仅手动调用，禁止自动触发] ZCodium / ZCode 客户端�
 
 > 本 skill 由 **zcode-tokenspeed 插件**提供，脚本就在本 skill 目录下的 `scripts/`（下文所有 `<skill目录>` 均指本目录）。
 
-**先跑这一条**（只读，不改任何文件，一条命令看全部 10 项功能的状态）：
+**先跑这一条**（只读，不改任何文件，一条命令看全部 8 项功能的状态）：
 
 ```bash
 python "<skill目录>/scripts/zcode_patcher.py" --all --check
@@ -57,10 +57,11 @@ python "<skill目录>/scripts/doctor.py" --where  # 只查「插件装在哪」+
 | ⑤ 模型拉取按钮 | 需要 | 需要，优先对齐官方 `model-provider-add-model-button` 契约，模板按 `optionSpecs` 新格式写入 |
 | ⑥ 思考强度滑条 | 需要 | 需要（优先对接官方 `v4-model-config` 契约锚点） |
 | ⑦ 增强提示词 | —（新功能） | 需要：优先对接官方 `v4-model-config` 契约锚点；支持右键按供应商自选模型，持久化且免重启 |
+| ⑧ 更新下载镜像 | —（新功能） | 需要：改写主进程 updater 的 feed 基址 + 给下载失败文案附加提示；客户端结构与锚点见下 |
 
-> **升级会整体覆盖 app.asar**：除 ①（配置侧，写 `provider_config.json`）外，②–⑦ 升级后都需重跑。
-> 其中**重打包级**（④ TPS 状态栏 / ⑤ 模型拉取按钮 / ⑥ 思考强度滑条 / ⑦ 增强提示词）重跑时会按内容比对
-> 自动热更新脚本，无需先 `--revert`；② 用量图 / ③ 弹窗加宽是**字节级原地覆盖**，重跑即可。
+> **升级会整体覆盖 app.asar**：除 ①（配置侧，写 `provider_config.json`）外，②–⑧ 升级后都需重跑。
+> 其中**重打包级**（③ TPS 状态栏 / ⑤ 模型拉取按钮 / ⑥ 思考强度滑条 / ⑦ 增强提示词 / ⑧ 更新下载镜像）
+> 重跑时会按内容比对自动热更新脚本，无需先 `--revert`；② 用量图 / ④ 弹窗加宽是**字节级原地覆盖**，重跑即可。
 
 - **本 fork 已移除**：思考档位配置（`--reasoning-config`）、思考等级内核补丁（无参执行）、
   窗口 ID 缺陷修复（`--window-id-fix`）三个模块；对应命令不再存在。
@@ -82,7 +83,7 @@ python "<skill目录>/scripts/doctor.py" --where  # 只查「插件装在哪」+
 
 插件在 ZCodium 的「设置 → 插件 → 已安装 → 点开插件 → 高级信息 → 配置」里声明了 10 个开关。**不拨也能用**：没保存过配置时按清单默认值（全开）注入。拨动开关并点「保存配置」后，插件会在**下次会话启动时登记期望状态**，再由 `apply_after_exit.py` 在 **客户端退出时写入**（写完自动重启客户端），不需要手动跑命令（插件的安装方式见仓库 README 的「安装」章节）：
 
-> **为什么十项一律等退出**：`zcode_patcher.py` 的运行预检是**全局**的 —— `zcode_running()` 同时查
+> **为什么八项一律等退出**：`zcode_patcher.py` 的运行预检是**全局**的 —— `zcode_running()` 同时查
 > `tasklist` 里的 `ZCodium.exe` / `ZCode.exe`，与 target 无关，命中就直接 `return 2` 拒绝写入（app.asar 被锁、
 > `config.json` / `provider_config.json` 会被客户端回写覆盖）。而会话钩子**必然**在客户端运行中触发，
 > 所以「会话内立即生效」这条路走不通。`sync.py` 的策略是**先试立即写，被拒就自动转交退出后看护**，
@@ -97,6 +98,7 @@ python "<skill目录>/scripts/doctor.py" --where  # 只查「插件装在哪」+
 | 增强提示词按钮 | `--enhance-prompt` | 开 | 客户端退出时自动应用，**再启动**才生效（两次启停） |
 | 设置页模型拉取按钮 | `--model-puller` | 开 | 客户端退出时自动应用，**再启动**才生效（两次启停） |
 | 界面显示名称 | `--display-name --name <名字>` | **空串**（= 强制写回 ZCodium） | 值是名字本身（字符串型开关）；客户端退出时自动应用；空串表示「无参语义」：目标固定为 ZCodium |
+| 更新下载镜像 | `--update-mirror [--mirror <前缀>]` | 开 | 客户端退出时自动应用，**再启动**才生效（两次启停） |
 
 行为约定（`scripts/sync.py`，由 SessionStart hook 调用）：
 
@@ -126,7 +128,7 @@ python "<skill目录>/scripts/doctor.py" --where  # 只查「插件装在哪」+
 - 日志与心跳：`scripts/_sync.log`（同步日志）、`scripts/_sync.last`（每次被调用都刷新，
   证明「钩子到底跑没跑」）。没找到配置时会记录 `config.json` 里 `plugins` 的实际键名。
 - 一键自检：`python scripts/doctor.py`（只读）——插件是否安装/启用、配置是否保存过、
-  钩子是否跑过、十项补丁状态，末尾直接给卡点结论。`--where` 只查安装位置，
+  钩子是否跑过、八项补丁状态，末尾直接给卡点结论。`--where` 只查安装位置，
   `--where-all` 连扫过的全部候选目录一起列（本机 120 个，默认只列命中项）。
 - **插件副本的三种落点**（判断「装没装」要**按清单里的 name 认**，不能靠目录名）：
   - `<数据>/cli/plugins/marketplaces/<市场 id>/` —— directory 来源；`source: "./"` 时**市场根即插件根**
@@ -216,11 +218,10 @@ python "<skill目录>/scripts/zcode_patcher.py" --model-puller
 > 也可以自己挂一条计划任务调用 `scripts/apply_after_exit.py`（它自行探测安装位置，
 > 退出后按期望状态应用补丁并重启 ZCode）；不需要时删掉该任务即可。
 
-十个补丁，均幂等、可检查、可还原、ZCode 升级后需重打：
+八个补丁，均幂等、可检查、可还原、ZCode 升级后需重打：
 
 | 能力 | 说法 | 命令 | 改哪里 |
 |---|---|---|---|
-| 思考等级透传（≤3.11） | 给自定义模型配思考等级 | `python zcode_patcher.py [--check/--revert/--extract]` | 内核 zcode.cjs（原地改写，.bak 备份） |
 | 打开统计图 | 用量页趋势图/饼图去截断 | `python zcode_patcher.py --usage-chart [--check/--revert]` | app.asar 内渲染文件（同长度原地改字节 + integrity 同步） |
 | 打开状态栏 | 输入框下方居中统计条（**v2 纯 DOM 观测，3.12.2+ 安全**；右键可切工具栏/会话顶部 sticky）：本轮指标 + 会话累计（第 N 轮/输入/命中+平均命中率/累出） | `python zcode_patcher.py --tps-footer [--check/--revert]` | app.asar（重打包级：注入脚本 + 挂载 index.html） |
 | 思考强度滑条 | 工具栏「思考 · 档名」入口，点击弹出拖动条面板（dsh-reasoning-effort 同款：胶囊轨道 + canvas 像素辐射 + 白色旋钮，连续跟手、松手吸附）；原生下拉隐藏，拖完即时生效 | `python zcode_patcher.py --thought-slider [--check/--revert]` | app.asar（重打包级：注入脚本 + 挂载 index.html） |
@@ -228,6 +229,7 @@ python "<skill目录>/scripts/zcode_patcher.py" --model-puller
 | **增强提示词** | 输入框旁一键润色草稿（可恢复原文）；**右键**弹出菜单选择使用哪个模型 | `python zcode_patcher.py --enhance-prompt [--check/--revert]` | app.asar（重打包级：renderer 脚本 + index.html + preload 桥 + main IPC） |
 | 模型拉取按钮 | 设置页一键拉取/勾选模型 | `python zcode_patcher.py --model-puller [--check/--revert]` | app.asar（重打包级：renderer 脚本 + index.html + preload 桥 + main IPC） |
 | **界面显示名称** | 改界面左下角显示名（不传 `--name` 则强制写回 ZCodium） | `python zcode_patcher.py --display-name --name "<名字>" [--check/--revert]` | app.asar（重打包级：按表达式上下文定位并替换字面量） |
+| **更新下载镜像** | 更新检测与安装包下载改走 gh-proxy（GitHub 链接自动加镜像前缀），失败提示可重试/手动下载 | `python zcode_patcher.py --update-mirror [--mirror <前缀>] [--check/--revert]` | app.asar（重打包级：改写 main bundle 的 feed 字面量 + 包一层错误提示） |
 
 > **界面显示名称是字符串型开关**：配置项 `display_name` 的值就是目标名字
 > （`plugins.options[...].display_name = "Bludoge"`）。
@@ -237,6 +239,33 @@ python "<skill目录>/scripts/zcode_patcher.py" --model-puller
 > 后者只需写配置再跑一次 `sync.py`，**不要自己写看护脚本**——名字会经
 > `patch_args()` → `--want=display_name=<名字>` → 看护 `_task_args()` 全链路透传。
 > `--check` 会打印当前实际值（如「待写入（当前值：Bludoge）」），可直接据此回答用户。
+
+### 更新下载镜像（`--update-mirror`）
+
+**复用客户端自带的整条更新链路**，不重新实现检测/下载/安装：客户端走 `electron-updater` 的
+generic provider，检测读 `<feed>/latest.yml`，下载与安装都由 electron-updater 负责
+（差分下载失败会自动回退全量）。补丁只做两件事，都在 `out/main/index.js`：
+
+1. **换 feed 基址**：`https://github.com/<owner>/<repo>/releases/latest/download/`
+   → `https://gh-proxy.com/https://github.com/<owner>/<repo>/releases/latest/download/`。
+   `latest.yml` 里的下载项是**相对路径**（实测 `url: ZCodium-1.19.0-win-x64.exe`，
+   另有 `.blockmap` 供差分下载），electron-updater 用 `new URL(relative, baseUrl)` 解析，
+   所以改基址就能让 yml、安装包、blockmap 全部走镜像，不必逐个改写。
+2. **加失败提示**：客户端把异常压成一行字符串透传给界面（`let r=t instanceof Error?t.message:String(t)`），
+   补丁把这句表达式包一层，对**下载/网络类**错误追加「可重试，或手动到 releases 页下载安装包」；
+   普通业务错误与既有状态机完全不受影响。
+
+要点：
+
+- **镜像地址可换**：`--mirror https://your-proxy/`（默认 `https://gh-proxy.com/`，会自动补尾斜杠）。
+  非法值（非 http(s)、含空白/引号）直接拒绝，不会写进 asar。
+- **只认 `releases/latest/download` 形态**：issue、官网、页面地址等其它 GitHub 链接一律不动。
+- **幂等可重跑**：换镜像地址时先剥旧前缀再包新的，不会叠成 `proxyA/proxyB/github`；提示包裹也不会套两层。
+- **精确还原**：`--revert` 摘除标记块、摘掉提示包裹、剥掉镜像前缀，`out/main/index.js` 逐字节回到原样；
+  同一文件里的其它补丁（增强提示词 / 模型拉取）改动不受影响。
+- **官方覆盖入口仍优先**：启动参数 `--zcode-update-feed-url` 与环境变量 `ZCODE_UPDATE_FEED_URL`
+  在客户端里优先级高于这条兜底常量，本补丁不改它们。
+- 落盘前有自检：结果必须是「1 处镜像 feed、0 处直连、1 处提示包裹」，否则拒绝写入。
 
 两个及以上功能可一次执行：`python zcode_patcher.py --usage-chart --model-width --tps-footer --thought-slider --model-puller`。
 全部功能一条命令：`python zcode_patcher.py --all [--check/--revert]`（等价于写全上表所有补丁参数）。
@@ -250,14 +279,15 @@ python "<skill目录>/scripts/zcode_patcher.py" --model-puller
 
 1. **定位安装**：脚本自动探测（运行中进程 → 注册表 → 常见目录，跨 Windows/macOS/Linux，见「跨平台约定」）；探测不到就把安装根目录作为位置参数传入（加 `--verbose` 看每一步探测结果）。
 2. **只读核实**（能否生效的判断，全部只读，可放心先跑）：
-   - `python zcode_patcher.py --all --check`：**一条命令看全部 10 项**（含客户端版本、10 行执行汇总表）。
+   - `python zcode_patcher.py --all --check`：**一条命令看全部 8 项**（含客户端版本、执行汇总表）。
      用户问「现在什么状态」「装好了吗」时先跑这条；下面各条是单项细看。
    - `python zcode_patcher.py --usage-chart --check`：两个截断表达式是否命中。
    - `python zcode_patcher.py --model-width --check`：扁平弹窗锚点是否命中（3.14.x 渠道子菜单锚点已不存在，报「上游已改为自适应宽度，无需补丁」属预期）。
    - `python zcode_patcher.py --tps-footer --check`：index.html 是否找到、注入状态。
    - `python zcode_patcher.py --thought-slider --check`：滑条脚本注入状态。
    - `python zcode_patcher.py --model-puller --check`：四组件（renderer / index 挂载 / preload 桥 / main handler）逐个是否就位。
-   - `python zcode_patcher.py --enhance-prompt --check`：同上四组件（增强提示词与拉取按钮共用 preload/main 锚点，
+   - `python zcode_patcher.py --update-mirror --check`：更新 feed 是否已指向镜像（报「未打 / 已打 / 含旧版组件」）。
+  - `python zcode_patcher.py --enhance-prompt --check`：同上四组件（增强提示词与拉取按钮共用 preload/main 锚点，
      注入段按 `/*zp:begin:<块名>*/` 标记定界，两者可独立装卸、互不干扰）。
    - 脚本对「表达式出现次数 ≠1」「锚点不唯一」等情况一律拒绝盲改并报告原因——报告即结论，不要绕过。
 3. **确认备份就绪并展示还原命令**（打补丁前必须完成，AI 代执行时明确提示用户保存还原命令）：

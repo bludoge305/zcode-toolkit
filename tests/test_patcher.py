@@ -2336,10 +2336,10 @@ class TestAutoInject(unittest.TestCase):
         """看护必须将同方向的补丁参数合并为批量调用，避免多次解包/重打包 asar 导致 20s+ 耗时。"""
         import apply_after_exit as aae
 
-        # ① 全量默认任务（7项全部应用）应合并为 1 次批量调用
+        # ① 全量默认任务应合并为 1 次批量调用（数量随 DEFAULT_TASKS 增长，不写死）
         default_tasks = [(args, False) for args in aae.DEFAULT_TASKS]
         batched = aae.batch_tasks(default_tasks)
-        self.assertEqual(len(batched), 1, "全量 7 项应用任务应合并为单次调用")
+        self.assertEqual(len(batched), 1, "全量应用任务应合并为单次调用")
         args, rev = batched[0]
         self.assertFalse(rev)
         self.assertIn("--tps-footer", args)
@@ -2347,7 +2347,9 @@ class TestAutoInject(unittest.TestCase):
         self.assertIn("--thought-slider", args)
         self.assertIn("--model-puller", args)
         self.assertIn("--usage-chart", args)
-        self.assertEqual(len(args), 7)
+        self.assertIn("--update-mirror", args)
+        # 合并后不得丢参数：等于所有任务参数池的并集
+        self.assertEqual(len(args), len({a for t, _r in default_tasks for a in t}))
 
         # ② 混合任务：关闭项走一次 revert，开启项走一次 apply（先还原后应用）
         mixed_tasks = [
@@ -4405,3 +4407,180 @@ class TestNoSidecarIsOn(TempCase):
         raw, header, ds = zp._asar_header_raw(self.asar)
         blob = zp._asar_entry_bytes(raw, ds, zp._asar_find_entry(header, "out/renderer/a.js"))
         self.assertIn(b"`ZCodium`", blob)
+
+
+# ---------------------------------------------------------------- 更新下载镜像
+
+class TestUpdateMirror(TempCase):
+    """--update-mirror：复用客户端自带更新链路，只换 feed 基址并加失败提示。
+
+    这条链路的真实形态（ZCodium 1.19.0 实测）：
+      * `out/main/index.js` 里 updater 的兜底 feed 是 GitHub releases 原始地址常量
+      * `latest.yml` 的下载项是**相对路径**，electron-updater 用 new URL(rel, base) 解析
+      → 因此只改基址就能让 yml / 安装包 / blockmap 全部走镜像
+    """
+
+    FEED = b'https://github.com/ZCodium-project/ZCodium/releases/latest/download/'
+    # 与真实 bundle 同形：feed 常量 + 错误归一化表达式（lo() 的入参处理）
+    MAIN = (b'var A="ZCODE_UPDATE_FEED_URL",Dk="' + FEED + b'";'
+            b'function iI(t){let e=t||Dk;u.setFeedURL({provider:"generic",url:e})}'
+            b'function lo(t,e){let r=t instanceof Error?t.message:String(t),n=r.length;return n}'
+            b'var tail=1;')
+
+    def setUp(self):
+        super().setUp()
+        self.asar = self.tmp / "app.asar"
+        build_asar(self.asar, {"out/main/index.js": self.MAIN,
+                               "out/renderer/index.html": b"<body></body>"})
+
+    def main_blob(self) -> bytes:
+        return read_entry(self.asar, "out/main/index.js")
+
+    def test_apply_mirrors_feed_and_adds_hint(self):
+        self.assertTrue(quiet(zp.process_update_mirror, self.asar, False, False))
+        blob = self.main_blob()
+        # ① feed 基址被包上镜像前缀，且不再有裸 GitHub feed
+        self.assertIn(b'"https://gh-proxy.com/' + self.FEED, blob)
+        self.assertIsNone(zp.UPDATE_FEED_RE.search(blob))
+        # ② 失败提示：错误归一化表达式被包一层，原表达式仍完整保留
+        wrapped = zp.UPDATE_HINT_WRAPPED.search(blob)
+        self.assertIsNotNone(wrapped)
+        self.assertIn(b"t instanceof Error?t.message:String(t)", wrapped.group(0))
+        # ③ 提示函数与手动下载地址都在
+        self.assertIn(b"__zpUpdateHint", blob)
+        self.assertIn(zp.DEFAULT_RELEASE_PAGE.encode(), blob)
+        # ④ 其它语句未被破坏
+        self.assertIn(b"setFeedURL({provider:\"generic\"", blob)
+        self.assertTrue(blob.endswith(b"var tail=1;\n;\n") or b"var tail=1;" in blob)
+
+    def test_apply_is_idempotent(self):
+        self.assertTrue(quiet(zp.process_update_mirror, self.asar, False, False))
+        first = self.main_blob()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertTrue(zp.process_update_mirror(self.asar, False, False))
+        self.assertIn("跳过", out.getvalue())
+        self.assertEqual(self.main_blob(), first, "重复执行必须逐字节不变")
+
+    def test_check_reports_state(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertTrue(zp.process_update_mirror(self.asar, True, False))
+        self.assertIn("未打", out.getvalue())
+        self.assertIn("gh-proxy.com", out.getvalue())
+
+        self.assertTrue(quiet(zp.process_update_mirror, self.asar, False, False))
+        out2 = io.StringIO()
+        with contextlib.redirect_stdout(out2):
+            self.assertTrue(zp.process_update_mirror(self.asar, True, False))
+        text = out2.getvalue()
+        self.assertIn("已打", text)
+        self.assertNotIn("未打", text)
+
+    def test_check_honors_stale_wording_for_sync(self):
+        """镜像地址换了 → --check 必须报「含旧版组件」，sync.check_state 据此判 stale 重跑。
+
+        只报裸「已打」会让 run_sync 走「已一致」continue，换镜像永远不生效且无报错。
+        """
+        self.assertTrue(quiet(zp.process_update_mirror, self.asar, False, False))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertTrue(zp.process_update_mirror(
+                self.asar, True, False, mirror="https://mirror.example.com/"))
+        self.assertIn("含旧版组件", out.getvalue())
+
+    def test_switch_mirror_rewrites_without_stacking(self):
+        """换镜像地址：旧前缀被剥掉，不会叠成 proxyA/proxyB/github。"""
+        self.assertTrue(quiet(zp.process_update_mirror, self.asar, False, False))
+        self.assertTrue(quiet(zp.process_update_mirror, self.asar, False, False,
+                             mirror="https://mirror.example.com"))
+        blob = self.main_blob()
+        self.assertIn(b'"https://mirror.example.com/' + self.FEED, blob)
+        self.assertNotIn(b"gh-proxy.com", blob)
+        self.assertEqual(len(zp.UPDATE_MIRRORED_RE.findall(blob)), 1)
+        self.assertEqual(len(zp.UPDATE_HINT_WRAPPED.findall(blob)), 1, "提示包裹不得叠加")
+
+    def test_revert_restores_original_bytes(self):
+        before = self.main_blob()
+        self.assertTrue(quiet(zp.process_update_mirror, self.asar, False, False))
+        self.assertNotEqual(self.main_blob(), before)
+        self.assertTrue(quiet(zp.process_update_mirror, self.asar, False, True))
+        self.assertEqual(self.main_blob(), before, "还原必须逐字节回到原样")
+        self.assertFalse((self.tmp / "app.asar.update-mirror-patch.json").exists())
+
+    def test_revert_keeps_other_patches(self):
+        """外科手术式还原：只摘自己的痕迹，不动同一文件里的其它补丁改动。"""
+        other = b"/* other-patch-marker */"
+        with open(self.asar, "r+b") as f:
+            blob = self.MAIN + other
+        build_asar(self.asar, {"out/main/index.js": blob,
+                               "out/renderer/index.html": b"<body></body>"})
+        self.assertTrue(quiet(zp.process_update_mirror, self.asar, False, False))
+        self.assertTrue(quiet(zp.process_update_mirror, self.asar, False, True))
+        self.assertIn(other, self.main_blob())
+
+    def test_dry_run_writes_nothing(self):
+        before = self.main_blob()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertTrue(zp.process_update_mirror(self.asar, False, False, dry_run=True))
+        self.assertIn("将重打包", out.getvalue())
+        self.assertEqual(self.main_blob(), before)
+        self.assertFalse((self.tmp / "app.asar.update-mirror.bak").exists())
+
+    def test_rejects_anchor_change(self):
+        """结构变了（找不到 feed / 找不到错误归一化）→ 拒绝盲改，不动文件。"""
+        build_asar(self.asar, {"out/main/index.js": b"var x=1;"})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertFalse(zp.process_update_mirror(self.asar, False, False))
+        self.assertIn("拒绝盲改", out.getvalue())
+        self.assertEqual(self.main_blob(), b"var x=1;")
+
+    def test_rejects_bad_mirror(self):
+        for bad in ("gh-proxy.com", "ftp://x/", "https://a b/", 'https://x/"y'):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertFalse(zp.process_update_mirror(
+                    self.asar, False, False, mirror=bad), f"应拒绝 {bad!r}")
+            self.assertIn("[!]", out.getvalue())
+        self.assertEqual(self.main_blob(), self.MAIN, "非法镜像地址不得写盘")
+
+    def test_normalize_mirror_appends_slash(self):
+        self.assertEqual(zp._normalize_mirror("https://a.com"), "https://a.com/")
+        self.assertEqual(zp._normalize_mirror("https://a.com/"), "https://a.com/")
+        self.assertEqual(zp._normalize_mirror(None), zp.DEFAULT_UPDATE_MIRROR)
+        self.assertEqual(zp._normalize_mirror("  "), zp.DEFAULT_UPDATE_MIRROR)
+
+    def test_hint_only_touches_networkish_messages(self):
+        """提示只附加在与下载/网络相关的错误上，普通业务错误文案不受影响。"""
+        block = zp._update_mirror_block(zp.DEFAULT_UPDATE_MIRROR).decode()
+        self.assertIn("download", block)
+        self.assertIn("ERR_", block)
+        self.assertIn("手动到", block)
+        # 触发词不匹配时原样返回（逻辑内联在注入块里，这里核对判据串存在）
+        self.assertIn('if(typeof v!=="string"||!v)return v;', block)
+        self.assertIn("if(v.indexOf(\"镜像\")>=0)return v;", block)
+
+    def test_ignores_non_feed_github_urls(self):
+        """issue / 官网等其它 GitHub 链接不得被改写（只认 releases/latest/download）。"""
+        other = b'"https://github.com/ZCodium-project/ZCodium/issues"'
+        build_asar(self.asar, {"out/main/index.js": self.MAIN + other,
+                               "out/renderer/index.html": b"<body></body>"})
+        self.assertTrue(quiet(zp.process_update_mirror, self.asar, False, False))
+        blob = self.main_blob()
+        self.assertIn(other, blob, "issues 链接必须保持原样")
+        self.assertIn(b'"https://gh-proxy.com/' + self.FEED, blob)
+
+    def test_hint_anchor_accepts_common_terminators(self):
+        """锚点必须接受 `,` `;` `)` 三种收尾：压缩器在不同上下文写法不同。
+
+        曾经只认逗号，一旦客户端把它写成语句结尾（`;`）或实参位置（`)`），
+        补丁就会报「未定位到锚点」并拒绝执行——功能静默失效。
+        """
+        for tail in (b",x=1", b";x=1", b")}"):
+            sample = b"let r=t instanceof Error?t.message:String(t)" + tail
+            wrapped = zp._hint_wrap(sample)
+            self.assertIn(b"__zpUpdateHint(", wrapped, f"未识别收尾 {tail!r}")
+            self.assertEqual(zp._hint_unwrap(wrapped), sample,
+                             f"收尾 {tail!r} 的包裹无法精确还原")

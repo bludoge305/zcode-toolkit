@@ -86,6 +86,7 @@ PATCHES = [
     ("enhance_prompt", ["--enhance-prompt"], True),
     ("model_puller", ["--model-puller"], True),
     ("display_name", ["--display-name"], True),            # 品牌名替换（重打包级）
+    ("update_mirror", ["--update-mirror"], True),          # 更新下载镜像（重打包级）
 ]
 
 #: 参数需要按「开关的当前值」动态拼装的补丁。

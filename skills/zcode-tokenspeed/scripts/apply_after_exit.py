@@ -165,8 +165,9 @@ PATCH_ARGS = {
     "enhance_prompt": ["--enhance-prompt"],
     "model_puller": ["--model-puller"],
     "display_name": ["--display-name"],
+    "update_mirror": ["--update-mirror"],
 }
-# 未收到 --want 时的默认动作（本地计划任务用）：全量 7 项补丁按序全部应用
+# 未收到 --want 时的默认动作（本地计划任务用）：全量补丁按序全部应用
 DEFAULT_TASKS = [
     ["--reasoning-config"],
     ["--usage-chart"],
@@ -175,6 +176,7 @@ DEFAULT_TASKS = [
     ["--thought-slider"],
     ["--enhance-prompt"],
     ["--model-puller"],
+    ["--update-mirror"],
 ]
 
 

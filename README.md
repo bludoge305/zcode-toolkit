@@ -24,7 +24,7 @@
 - 🔍 **模型弹窗加宽**：扁平模型列表从 192px 扩到 320px，长模型名不再被省略。
 - ⚡ **设置页模型拉取**：从供应商 `/models` 拉取列表，勾选后自动写入模型配置。
 - 🏷️ **界面显示名替换**：把左下角显示名改成任意 1–40 字符的名字；无参执行则写回 `ZCodium`。
-- 🐞 **窗口 ID 缺陷修复**：修 ZCodium 1.0.2 关窗时的 `ReferenceError`。
+- 🌐 **更新下载镜像**：客户端「检查更新」与安装包下载统一经 gh-proxy.com 镜像，失败时提示可重试或手动下载。
 - 🛡️ **升级无感自愈**：感知客户端升级，退出时由单例看护批量重打补丁并自动拉起客户端。
 
 > [!IMPORTANT]
@@ -136,7 +136,7 @@
 /zcode-patch-status
 ```
 
-它会只读检查全部 10 项，并用中文表格给出「已打 / 未打 / 不适用 / 目标不存在」。
+它会只读检查全部 8 项，并用中文表格给出「已打 / 未打 / 不适用 / 目标不存在」。
 
 也可以从命令行做一次完整自检：
 
@@ -144,7 +144,7 @@
 # 先定位插件实际安装目录（不要站在 cache/<市场名> 这一层找 scripts）
 python "<skill目录>/scripts/doctor.py" --where
 
-# 只读体检：安装位置、插件启用、配置、心跳、10 项补丁状态
+# 只读体检：安装位置、插件启用、配置、心跳、8 项补丁状态
 python "<skill目录>/scripts/doctor.py"
 
 # 一条命令检查全部补丁
@@ -154,10 +154,10 @@ python "<skill目录>/scripts/zcode_patcher.py" --all --check
 正常结果应包含：
 
 ```text
-合计 10 项：成功 10，失败 0
+合计 8 项：成功 8，失败 0
 ```
 
-> `成功 10` 表示 10 项都**检查出了确定状态**，不等于 10 项都已经写入。
+> `成功 8` 表示 8 项都**检查出了确定状态**，不等于 8 项都已经写入。
 > 例如品牌名替换会显示「待写入（当前值：Bludoge）」，这是配置目标与当前 asar 不一致，
 > 退出客户端后看护会把它改成目标值。
 
@@ -201,13 +201,11 @@ GitHub 来源的市场通常落在：
 | 用量页去截断 | `usage_chart` | 开 | `app.asar` | 趋势图 / 饼图全量展示，不再只画 Top 6 / Top 5 |
 | 模型弹窗加宽 | `model_width` | 开 | `app.asar` | 扁平模型列表 192px → 320px |
 | 设置页模型拉取 | `model_puller` | 开 | `app.asar` + IPC | 从供应商 `/models` 拉取并批量写入 |
-| 思考档位配置（3.14+） | `reasoning_config` | 开 | `provider_config.json` | 原生 `optionSpecs`，不需要内核补丁 |
 | 界面显示名称 | `display_name` | 空串 | `app.asar` | 空串 = 强制写回 `ZCodium`；非空 = 改成该名字 |
-| 窗口 ID 缺陷修复 | `window_id_fix` | 开 | `app.asar` | 修 ZCodium 1.0.2 关窗 `ReferenceError` |
-| 思考档位内核补丁（旧版） | `core_patch` | 开 | `zcode.cjs` | 仅 ≤ 3.11.2 需要；3.14+ 自动识别为「不适用」 |
+| 更新下载镜像 | `update_mirror` | 开 | `app.asar` | 更新与安装包下载走 gh-proxy 镜像 |
 
-> 前 9 项是当前主功能；最后一项是旧版内核的兜底补丁。3.14+ 客户端会自动跳过它，
-> 不会误报失败，也不会改写内核。
+> 本 fork 已移除「思考档位配置」「思考档位内核补丁」「窗口 ID 缺陷修复」三个模块，
+> 对应命令不再存在（传了会报无法识别的参数）。
 
 ---
 
@@ -276,8 +274,6 @@ GitHub 来源的市场通常落在：
 - 关闭该开关的语义是**不托管**：停止自动同步，但不会主动还原 `provider_config.json`，
   避免和客户端退出时的回写互相打架。
 
-**旧版内核补丁（≤ 3.11.2）**：3.14+ 客户端会自动识别为「本补丁不适用」，不需要手动关闭。
-只有 3.11.2 及更早版本才需要 `core_patch`。
 
 ### 8. 界面显示名称
 
@@ -301,17 +297,30 @@ GitHub 来源的市场通常落在：
   ZCodium 1.0.2 的 asar 原值可能是 `Bludoge`，按原值还原并不能得到 `ZCodium`。
 - `/zcode-patch-status` 会先读配置里的目标名再检查；配置目标不是 `ZCodium` 时不会再误报。
 
-### 9. 窗口 ID 缺陷修复
+### 9. 更新下载镜像
 
-ZCodium 1.0.2 的渲染层里有：
+客户端自带完整更新链路（`electron-updater` 的 generic provider：检测读 `<feed>/latest.yml`，
+下载与安装由 electron-updater 负责，差分失败自动回退全量）。补丁不重写这些逻辑，只在
+`out/main/index.js` 上做两处最小改动：
 
-```js
-.disposeWindow(browserWindowId)
+1. 把 feed 基址 `https://github.com/<owner>/<repo>/releases/latest/download/` 换成
+   `https://gh-proxy.com/` + 原地址。`latest.yml` 里的下载项是相对路径，electron-updater
+   用 `new URL(relative, baseUrl)` 解析，因此 `latest.yml`、安装包、`.blockmap` 全部跟着走镜像。
+2. 把错误归一化表达式 `let r=t instanceof Error?t.message:String(t)` 包一层，对下载/网络类
+   错误追加「可重试，或手动到 releases 页下载安装包」。
+
+```bash
+# 检查
+python "<skill目录>/scripts/zcode_patcher.py" --update-mirror --check
+# 打补丁（默认 gh-proxy.com，可换镜像前缀）
+python "<skill目录>/scripts/zcode_patcher.py" --update-mirror
+python "<skill目录>/scripts/zcode_patcher.py" --update-mirror --mirror https://your-proxy/
+# 还原（逐字节回到 GitHub 原始地址）
+python "<skill目录>/scripts/zcode_patcher.py" --update-mirror --revert
 ```
 
-但同作用域内实际可用的变量是 `n = e.webContents.id`，导致关闭窗口时抛 `ReferenceError`。
-补丁将其改为 `.disposeWindow(n)`。如果上游版本已经自行修复，脚本会报
-「目标不存在（已修复/无需处理）」，这是正常结果，不是失败。
+只认 `releases/latest/download` 形态：issue、官网等其它 GitHub 链接不动。启动参数
+`--zcode-update-feed-url` 与环境变量 `ZCODE_UPDATE_FEED_URL` 仍是更高优先级的官方覆盖入口。
 
 ### 10. 升级无感自愈
 
@@ -328,7 +337,7 @@ ZCodium 1.0.2 的渲染层里有：
 
 | 命令 | 作用 | 说明 |
 |---|---|---|
-| `/zcode-patch-status` | 只读检查全部 10 项 | 不写盘；品牌名按配置目标检查 |
+| `/zcode-patch-status` | 只读检查全部 8 项 | 不写盘；品牌名按配置目标检查 |
 | `/zcode-patch-apply` | 注入指定补丁 | 单功能单命令；重打包级补丁需先退出客户端 |
 | `/zcode-patch-revert` | 从备份精确还原 | 支持单项或全量；不会把旧版内核盖回新客户端 |
 | `/zcode-patch-doctor` | 诊断 / 一键自愈 | 默认只读；`--fix` 会启用插件并排期补齐 |
@@ -349,16 +358,14 @@ ZCodium 1.0.2 的渲染层里有：
 
 | 键 | 类型 | 默认 | 行为 |
 |---|---|:---:|---|
-| `reasoning_config` | 布尔 | `true` | 3.14+ 档位配置；关闭 = 不托管，不主动还原 |
 | `usage_chart` | 布尔 | `true` | 用量图表全量 |
 | `model_width` | 布尔 | `true` | 模型弹窗加宽 |
 | `tps_footer` | 布尔 | `true` | TPS 状态栏 |
 | `thought_slider` | 布尔 | `true` | 思考强度滑条 |
 | `enhance_prompt` | 布尔 | `true` | 增强提示词按钮 |
 | `model_puller` | 布尔 | `true` | 设置页模型拉取按钮 |
-| `core_patch` | 布尔 | `true` | ≤ 3.11.2 内核补丁；3.14+ 自动跳过 |
 | `display_name` | 字符串 | `""` | 目标显示名；空串 = 强制写回 `ZCodium` |
-| `window_id_fix` | 布尔 | `true` | 窗口 ID 缺陷修复 |
+| `update_mirror` | 布尔 | `true` | 更新下载走 gh-proxy 镜像 |
 
 **零配置自动注入**：从没保存过配置时，`sync.py` 会读取 `.zcode-plugin/plugin.json`
 里 `userConfig.*.default` 的默认值（全开），所以装完不需要先打开配置页。
@@ -378,7 +385,7 @@ ZCodium 1.0.2 的渲染层里有：
 ### 全量体检 / 预演 / 应用 / 还原
 
 ```bash
-# 只读体检全部 10 项
+# 只读体检全部 8 项
 python "<skill目录>/scripts/zcode_patcher.py" --all --check
 
 # 预演：只报告会改哪些文件，不写盘
@@ -418,14 +425,10 @@ python "<skill目录>/scripts/zcode_patcher.py" --enhance-prompt --check
 # 模型拉取按钮
 python "<skill目录>/scripts/zcode_patcher.py" --model-puller --check
 
-# 窗口 ID 缺陷修复
-python "<skill目录>/scripts/zcode_patcher.py" --window-id-fix --check
+# 更新下载镜像
+python "<skill目录>/scripts/zcode_patcher.py" --update-mirror --check
 
-# 3.14+ 档位配置
-python "<skill目录>/scripts/zcode_patcher.py" --reasoning-config --check
-python "<skill目录>/scripts/zcode_patcher.py" --reasoning-config --dry-run
-python "<skill目录>/scripts/zcode_patcher.py" --reasoning-config
-python "<skill目录>/scripts/zcode_patcher.py" --reasoning-config --revert
+# 窗口 ID 修复 / 档位配置等模块已在本 fork 移除，对应命令不再存在
 ```
 
 ### 显示名称
@@ -551,9 +554,7 @@ SessionStart
 | 类型 | 代表功能 | 写入方式 |
 |---|---|---|
 | 字节级原地覆盖 | 用量图表、模型加宽 | 同长度替换，不改 offset，更新条目 integrity |
-| ASAR 重打包 | TPS、滑条、增强提示词、模型拉取、显示名、窗口 ID | 增删/改条目后重排 offset 并校验全量 integrity |
-| 配置侧 | 思考档位（3.14+） | 写 `provider_config.json`，不动 asar |
-| 旧版内核 | `core_patch`（≤ 3.11.2） | 改 `glm/zcode.cjs` |
+| ASAR 重打包 | TPS、滑条、增强提示词、模型拉取、显示名、更新镜像 | 增删/改条目后重排 offset 并校验全量 integrity |
 
 ### 安全设计
 
@@ -788,7 +789,7 @@ python "<skill目录>/scripts/zcode_patcher.py" --tps-footer --revert
 
 | 客户端 | 版本 | 状态 |
 |---|---|---|
-| ZCodium | 1.0.2 | 实测；`--all --check` 10 项全部有结论 |
+| ZCodium | 1.0.2 | 实测；`--all --check` 8 项全部有结论 |
 | ZCode 原版 | 3.11.2 | 支持；思考档位走旧版内核补丁 |
 | ZCode 原版 | 3.14.x ~ 3.15.1 | 支持；思考档位走原生 `optionSpecs`，内核补丁自动跳过 |
 | Python | 3.10 / 3.12 / 3.13 | CI 覆盖；低于 3.10 会拒绝运行 |

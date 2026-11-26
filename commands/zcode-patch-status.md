@@ -11,6 +11,7 @@ python "<skill目录>/scripts/zcode_patcher.py" --tps-footer --check
 python "<skill目录>/scripts/zcode_patcher.py" --thought-slider --check
 python "<skill目录>/scripts/zcode_patcher.py" --enhance-prompt --check
 python "<skill目录>/scripts/zcode_patcher.py" --model-puller --check
+python "<skill目录>/scripts/zcode_patcher.py" --update-mirror --check
 # 品牌名替换：**必须先读配置里的目标名**，见下方「品牌名替换」一节
 ```
 
@@ -18,7 +19,7 @@ python "<skill目录>/scripts/zcode_patcher.py" --model-puller --check
 
 - **纯只读**，不要执行任何写入或 `--revert`。
 - 先确认目标客户端版本，并按 skill 里的「版本现状」表判断哪些补丁适用（3.14.x 下思考等级内核补丁已过时，档位改走 `optionSpecs`）。
-- 本命令覆盖**全部 7 项**（6 项 asar 补丁 + 品牌名替换），缺一不可。
+- 本命令覆盖**全部 8 项**（asar 补丁 + 品牌名替换 + 更新下载镜像），缺一不可。
 - 用中文汇总成一张表：每个补丁「已打 / 未打 / 不适用 / 目标不存在」，失配时给出脚本报告的原因，不要绕过脚本的拒绝结论。
 
 ## 品牌名替换（必须按配置检查，不要跑裸 `--check`）

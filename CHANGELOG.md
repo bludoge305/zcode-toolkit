@@ -11,6 +11,34 @@
 
 ## 本 fork 维护线（2026-10）
 
+### 0.6.42 — 新增「更新下载镜像」
+
+**需求**：客户端更新走 GitHub releases，国内经常拉不动。把更新下载统一改成经
+gh-proxy.com 访问。
+
+**做法（复用，不重写）**：客户端自带完整链路——`electron-updater` 的 generic provider，
+检测读 `<feed>/latest.yml`，下载/安装全由 electron-updater 负责（差分失败自动回退全量）。
+补丁只在 `out/main/index.js` 上做两处最小改动：
+
+1. **feed 基址换镜像**：`https://github.com/<owner>/<repo>/releases/latest/download/`
+   → `https://gh-proxy.com/` + 原地址。`latest.yml` 的下载项是相对路径
+   （实测 `url: ZCodium-1.19.0-win-x64.exe`，另有 `.blockmap`），electron-updater 用
+   `new URL(relative, baseUrl)` 解析，因此 yml、安装包、blockmap 全部跟着走镜像。
+2. **下载失败提示**：把错误归一化表达式
+   `let r=t instanceof Error?t.message:String(t)` 包一层，对下载/网络类错误追加
+   「可重试，或手动到 releases 页下载安装包」。普通业务错误与既有状态机不受影响。
+
+**接入位置**：新增 `--update-mirror`（`--mirror <前缀>` 可换镜像，默认 `https://gh-proxy.com/`），
+并接入 `--all` / `ALL_PATCH_FLAGS` / `sync.py` PATCHES / `apply_after_exit.py` PATCH_ARGS 与
+DEFAULT_TASKS / `doctor.py` PATCH_KEYS 与 REPACK_KEYS / 插件配置开关 `update_mirror`。
+
+**安全边界**：只认 `releases/latest/download` 形态（issue、官网链接不动）；非法镜像地址拒绝；
+换镜像先剥旧前缀不叠娃；`--revert` 逐字节回到原样且不动同文件里其它补丁的改动；
+落盘前自检「1 处镜像 feed / 0 处直连 / 1 处提示包裹」。真实 322MB asar 上验证：
+注入后 `node --check` 通过、integrity 自洽、幂等、还原逐字节一致。
+
+顺带把文档里过时的「10 项 / 7 项」计数校正为实际的 8 项。
+
 ### 0.6.41 — 修好润色报「供应商缺少 API Key / Base URL」
 
 **根因**：机器上同时存在 `~/.zcode/v2`（原版残留的空骨架，`providerRules: []`）

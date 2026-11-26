@@ -24,7 +24,7 @@ r"""zcode-tokenspeed 安装自检（doctor）——只读，不改任何文件�
   6. hooks/hooks.json 是否存在、命令是否可执行
   7. 钩子到底跑没跑过（_sync.last / _sync.log 心跳与日志）
   7.5 退出后看护有没有真的等到 ZCode 退出（决定补丁到底写没写进去）
-  8. 七项补丁当前在客户端里的实际状态
+  8. 八项补丁当前在客户端里的实际状态
 
 输出末尾给出「结论」，直接指出卡在哪一环、下一步该做什么。
 """
@@ -64,12 +64,13 @@ PATCH_KEYS = [
     ("enhance_prompt", "增强提示词"),
     ("model_puller", "模型拉取按钮"),
     ("display_name", "品牌名替换"),
+    ("update_mirror", "更新下载镜像"),
 ]
 # 「重打包级」= 要改写整个 app.asar（其余几项只改 provider_config.json / 字节级原地覆盖）。
 # 注意：**生效时机上各项没有区别** —— zcode_patcher.py 只要发现客户端在跑就一律拒绝写入，
 # 所以都得等退出后由看护写。这个集合只用来区分「改的东西有多重」，不再代表「要不要重启」。
 REPACK_KEYS = {"tps_footer", "thought_slider", "enhance_prompt", "model_puller",
-               "display_name"}
+               "display_name", "update_mirror"}
 
 OK, WARN, BAD, INFO = "  [√]", "  [!]", "  [×]", "  [i]"
 

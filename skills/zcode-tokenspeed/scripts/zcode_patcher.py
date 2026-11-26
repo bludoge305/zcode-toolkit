@@ -26,6 +26,11 @@ ZCodium / ZCode 客户端补丁工具（ZCodium-toolkit fork）
 七、品牌名替换（app.asar，--display-name --name <名字>）
   把界面显示名的兜底字面量换成自定义名字；不传 --name 时强制写回 ZCodium。
 
+八、更新下载镜像（app.asar，--update-mirror）
+  客户端自带的更新链路（electron-updater + generic provider）继续复用，只把 feed 基址
+  从 GitHub 原始地址换成镜像前缀，于是检测、差分/全量下载、安装全部走镜像；
+  另加一层失败提示，说明可以重试或手动升级。重打包级。
+
 注：本 fork 已移除「思考档位内核补丁（≤3.11）」「3.14+ 档位配置（--reasoning-config）」
 与「窗口 ID 缺陷修复（--window-id-fix）」三个模块——目标客户端为 ZCodium（optionSpecs
 原生档位机制，且窗口缺陷上游已修），这三项在此发行版上或不需要或已无目标。
@@ -115,6 +120,7 @@ ALL_PATCH_FLAGS = (
     "model_puller",
     "enhance_prompt",
     "display_name",       # 品牌兜底名替换（ZCodium → 自定义）
+    "update_mirror",      # 更新下载走镜像（gh-proxy）
 )
 
 
@@ -2010,7 +2016,8 @@ def _refresh_chart_sidecar(asar: Path) -> None:
         cur_size = asar.stat().st_size
     except OSError:
         return
-    for suffix in (".tps-patch.json", ".slider-patch.json", ".puller-patch.json"):
+    for suffix in (".tps-patch.json", ".slider-patch.json", ".puller-patch.json",
+                   ".update-mirror-patch.json"):
         side = asar.with_name(asar.name + suffix)
         if not side.is_file():
             continue
@@ -2684,6 +2691,326 @@ def process_display_name(asar: Path, check_only: bool, revert: bool, *,
         find_spans=find, make_replacement=repl, dry_run=dry_run)
 
 
+# ---------------------------------------------------------------- 更新下载镜像
+# 客户端自带完整更新链路：electron-updater + generic provider，检测读 `<feed>/latest.yml`，
+# 下载/安装交给 electron-updater（差分失败会自动回退全量）。这里**不重复实现**任何一步，
+# 只做两件事，都落在 out/main/index.js（主进程 bundle，ESM）上：
+#
+#   ① feed 基址改写：`https://github.com/<owner>/<repo>/releases/latest/download/`
+#      → `https://gh-proxy.com/https://github.com/<owner>/<repo>/releases/latest/download/`
+#      这条常量是 updater 的兜底 feed（启动参数 --zcode-update-feed-url / 环境变量
+#      ZCODE_UPDATE_FEED_URL 仍是更高优先级的官方覆盖入口，不动它）。
+#      latest.yml 里的下载项是**相对路径**（实测 `url: ZCodium-1.19.0-win-x64.exe`），
+#      electron-updater 用 `new URL(relative, baseUrl)` 解析，因此改基址即可让
+#      latest.yml、安装包、.blockmap 全部走镜像，不必逐个改写。
+#
+#   ② 下载失败提示：客户端把错误原样透传给界面（message 取 exception.message），
+#      于是用户只看到一句 "net::ERR_..."。补丁在 `message` 取值处包一层，
+#      附加镜像专属提示（重试 / 手动升级地址），不改变既有错误文案与状态机。
+#
+# 为什么用「注入语句 + 标记定界」而不是同长度字节替换：
+#   feed 常量前后长度不同（加前缀），且以后可能换镜像地址——重打包级链路
+#   （_repack_asar 重排 offset + 重算 integrity）本来就是本框架处理变长改写的标准做法，
+#   幂等判定与精确还原也随之复用（sidecar 记原始字节）。
+
+UPDATE_MIRROR_BLOCK = "zcode-update-mirror"
+
+#: 默认镜像前缀：`<镜像前缀><原始 HTTPS 地址>` 即代理地址（gh-proxy 的 URL 形式）。
+#: 可用 --mirror 换成任意同形态的反代（例如自建 `https://proxy.example.com/`）。
+DEFAULT_UPDATE_MIRROR = "https://gh-proxy.com/"
+
+#: 官方发行仓库的 releases 下载基址（兜底 feed）。只匹配 releases/latest/download 这一形态，
+#: 其它 GitHub 链接（issue、官网、页面地址）一律不动。
+UPDATE_FEED_RE = re.compile(
+    rb'"(https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/releases/latest/download/)"')
+#: 已经被镜像包过一层的形态，用于幂等判定与「换镜像地址」的重写。
+UPDATE_MIRRORED_RE = re.compile(
+    rb'"(https://[A-Za-z0-9.-]+(?::\d+)?/)(https://github\.com/[A-Za-z0-9_.-]+/'
+    rb'[A-Za-z0-9_.-]+/releases/latest/download/)"')
+
+#: 下载失败提示的注入点：`let r=<expr>,`（错误归一化：把异常压成一行字符串）。
+#: 这句在 main bundle 里唯一（`lo()` 的入参归一化），命中就把表达式整体包一层
+#: `__zpUpdateHint(...)`，不改变既有语义。
+#: 变量名走反向引用（压缩器重命名不影响）；收尾符号接受 `,` `;` `)` —— 压缩器在不同
+#: 上下文可能把这条声明写成后续声明（逗号）、语句结束（分号）或实参位置（右括号），
+#: 只认逗号会在那种版本上静默失效（实测锚点曾只匹配逗号形态）。
+#: 分组：1=`let 名=` 2=变量名 3=` instanceof Error?<名>.message:String(<名>)` 4=收尾符号
+UPDATE_HINT_ANCHOR = re.compile(
+    rb'(let [\w$]+=)([\w$]+)( instanceof Error\?\2\.message:String\(\2\))([,;)])')
+#: 已包过的形态（幂等判定 + 还原时摘掉包裹）。
+#: 分组：1=`let 名=` 2=`__zpUpdateHint(` 3=变量名 4=` instanceof ...` 5=`)` 6=收尾符号
+UPDATE_HINT_WRAPPED = re.compile(
+    rb'(let [\w$]+=)(__zpUpdateHint\()([\w$]+)'
+    rb'( instanceof Error\?\3\.message:String\(\3\))(\))([,;)])')
+#: 手动升级地址（客户端 macOS 分支与「未找到可安装更新」文案用的同一个 URL）。
+DEFAULT_RELEASE_PAGE = "https://github.com/ZCodium-project/ZCodium/releases/latest"
+
+
+def _update_mirror_block(mirror: str) -> bytes:
+    """生成注入块：镜像地址常量 + 失败提示函数。
+
+    追加在 main bundle **末尾**（不插进任何既有语句中间）。函数声明在模块顶层会被提升，
+    因此前面已有的代码在运行期调用它时它一定已定义；`const` 只被该函数体引用，
+    届时也早已初始化。mirror 已做合法性校验（见 _normalize_mirror）。
+    """
+    m = json.dumps(mirror, ensure_ascii=False)
+    page = json.dumps(DEFAULT_RELEASE_PAGE, ensure_ascii=False)
+    # 前导 `\n;` 必须在**标记块内部**：它既是与前一语句的安全分隔（bundle 末尾可能不是
+    # 分号结尾），也保证摘除本块时把它一起带走——否则每次还原都会留下一个多余的空语句，
+    # 幂等重建与精确还原都会失配（实测踩过）。
+    body = f'''
+;const __ZP_MIRROR__={m};
+const __ZP_RELEASE_PAGE__={page};
+function __zpUpdateHint(v){{
+try{{
+if(typeof v!=="string"||!v)return v;
+if(v.indexOf("镜像")>=0)return v;
+if(!/download|ERR_|ECONN|ETIMEDOUT|EAI_AGAIN|socket|network|aborted|timeout/i.test(v))return v;
+return v+"（本次更新经镜像下载；若仍失败可重试，或手动到 "+__ZP_RELEASE_PAGE__+" 下载安装包）";
+}}catch(_){{}}
+return v;
+}}
+'''.encode()
+    return _wrap_block(UPDATE_MIRROR_BLOCK, body)
+
+
+def _feed_to_mirror(blob: bytes, mirror: str) -> bytes:
+    """把 GitHub 原始 feed 字面量包上镜像前缀（已是镜像形态的先剥前缀，避免套娃）。"""
+    def _one(match: re.Match) -> bytes:
+        return b'"' + mirror.encode() + match.group(1) + b'"'
+
+    return UPDATE_FEED_RE.sub(_one, _feed_to_direct(blob))
+
+
+def _feed_to_direct(blob: bytes) -> bytes:
+    """把带镜像前缀的 feed 字面量还原成 GitHub 原始地址。"""
+    return UPDATE_MIRRORED_RE.sub(lambda m: b'"' + m.group(2) + b'"', blob)
+
+
+def _hint_wrap(blob: bytes) -> bytes:
+    """给错误归一化表达式包一层提示增强（已包过则原样返回）。"""
+    if UPDATE_HINT_WRAPPED.search(blob) is not None:
+        return blob
+
+    def _one(match: re.Match) -> bytes:
+        return (match.group(1) + b"__zpUpdateHint(" + match.group(2)
+                + match.group(3) + b")" + match.group(4))
+
+    return UPDATE_HINT_ANCHOR.sub(_one, blob)
+
+
+def _hint_unwrap(blob: bytes) -> bytes:
+    """摘掉提示增强的外层包裹，恢复原始表达式。"""
+    return UPDATE_HINT_WRAPPED.sub(
+        lambda m: m.group(1) + m.group(3) + m.group(4) + m.group(6), blob)
+
+
+def _normalize_mirror(mirror: str | None) -> str:
+    """校验并规范化镜像前缀：必须是 http(s) URL，且以 `/` 结尾。
+
+    非 http(s)、含空白/引号、或解析不出主机名时抛 ValueError —— 这类值写进 asar 会
+    让整段注入在运行时抛错（feed 换不成还算轻的，最坏是更新模块初始化失败）。
+    """
+    raw = (mirror or DEFAULT_UPDATE_MIRROR).strip()
+    if not raw:
+        raw = DEFAULT_UPDATE_MIRROR
+    if any(ch in raw for ch in " \t\r\n\"'`\\"):
+        raise ValueError(f"镜像地址含非法字符：{raw!r}")
+    if not re.match(r"^https?://[^/]+", raw, re.I):
+        raise ValueError(f"镜像地址必须是 http(s) URL：{raw!r}")
+    return raw if raw.endswith("/") else raw + "/"
+
+
+def _update_mirror_state(blob: bytes | None, mirror: str):
+    """判定注入状态，返回 (has_block, synced, clean, direct_count)。
+
+    has_block    —— 标记块存在（说明本补丁写过）
+    synced       —— 块逐字节等于当前期望内容，且没有残留的 GitHub 原始 feed
+    clean        —— 摘掉本块后的内容（保留其它补丁的改动；供还原/重新组装用）
+    direct_count —— 仍指向 GitHub 原始地址的 feed 条数
+    """
+    if blob is None:
+        return False, False, None, 0
+    want = _update_mirror_block(mirror)
+    span = _block_span(blob, UPDATE_MIRROR_BLOCK)
+    clean = None
+    if span is not None:
+        clean = blob[:span[0]] + blob[span[1]:]
+    has_block = span is not None
+    rest = clean if clean is not None else blob
+    direct_count = len(UPDATE_FEED_RE.findall(rest))
+    synced = has_block and blob[span[0]:span[1]] == want and direct_count == 0
+    return has_block, synced, clean, direct_count
+
+
+def _process_update_mirror(asar: Path, check_only: bool, revert: bool, *,
+                           mirror: str | None = None,
+                           dry_run: bool = False, version: str | None = None) -> bool:
+    """更新下载镜像（--update-mirror）：feed 基址换镜像 + 下载失败提示。
+
+    复用客户端自带的 electron-updater 链路，只改 feed 基址并给失败文案附加提示：
+      * feed 基址：GitHub releases 原始地址 → `<镜像前缀><原始地址>`
+      * 失败提示：错误归一化表达式外包一层，附加「可重试 / 手动下载」说明
+    """
+    label = "更新下载镜像"
+    side = asar.with_name(asar.name + ".update-mirror-patch.json")
+    bak = asar.with_name(asar.name + ".update-mirror.bak")
+    try:
+        target_mirror = _normalize_mirror(mirror)
+    except ValueError as e:
+        print(f"[!] {e}")
+        return False
+
+    try:
+        asar_size = asar.stat().st_size
+        raw, header, data_start = _asar_header_raw(asar)
+    except (OSError, ValueError) as e:
+        print(f"[!] {asar}\n    无法读取：{e}")
+        return False
+
+    ent = _asar_find_entry(header, PULLER_MAIN_PATH)
+    if ent is None:
+        print(f"[!] {asar}\n    未找到 {PULLER_MAIN_PATH}，版本结构可能已变，跳过")
+        return False
+    main_blob = _asar_entry_bytes(raw, data_start, ent)
+    has_block, synced, clean, direct_count = _update_mirror_state(main_blob, target_mirror)
+    hint_ok = (UPDATE_HINT_ANCHOR.search(main_blob) is not None
+               or UPDATE_HINT_WRAPPED.search(main_blob) is not None)
+
+    saved = None
+    if side.is_file():
+        try:
+            rec = json.loads(side.read_text(encoding="utf-8"))
+            if rec.get("asar_size") == asar_size:
+                saved = rec
+        except Exception:
+            saved = None
+
+    # 当前实际生效的镜像前缀（--check 报告用）
+    cur_mirror = None
+    m = UPDATE_MIRRORED_RE.search(main_blob)
+    if m is not None:
+        cur_mirror = (m.group(1) + m.group(2)).decode()
+
+    if check_only:
+        back = f"sidecar: {'有' if saved else '无'} | 备份: {'有' if bak.is_file() else '无'}"
+        if synced:
+            print(f"[*] {asar}\n    {label}: 已打 | 镜像: {cur_mirror or target_mirror} | "
+                  f"失败提示: {'有' if hint_ok else '无'} | {back}")
+        elif has_block or cur_mirror:
+            print(f"[*] {asar}\n    {label}: 已打（含旧版组件，重跑可自动更新）| "
+                  f"镜像: {cur_mirror or '未知'} → 期望 {target_mirror} | "
+                  f"失败提示: {'有' if hint_ok else '无'} | {back}")
+        elif direct_count:
+            print(f"[*] {asar}\n    {label}: 未打 | feed 仍指向 GitHub 原始地址"
+                  f"（{direct_count} 处）| 目标镜像: {target_mirror} | {back}")
+        else:
+            print(f"[*] {asar}\n    {label}: 未打（未定位到更新 feed，客户端结构可能已变）| {back}")
+        return True
+
+    if revert:
+        if not has_block and saved is None:
+            print(f"[.] {asar}\n    未打{label}，跳过")
+            return True
+        if dry_run:
+            print(f"[~] {asar}\n    将还原{label}（摘除注入块 + 摘掉提示包裹 + feed 回到 GitHub 原始地址）")
+            return True
+        # 外科手术式还原：按标记块摘除 + 摘掉提示包裹 + 剥掉镜像前缀，
+        # 不动其它补丁对同一文件的改动；块缺失（被手工改过）时退回 sidecar 原始字节。
+        restored = None
+        if clean is not None:
+            restored = _feed_to_direct(_hint_unwrap(clean))
+        elif saved and saved.get("main_original_b64"):
+            restored = base64.b64decode(saved["main_original_b64"])
+        if restored is None:
+            print(f"[!] {asar}\n    注入段形态不符且无可用 sidecar，拒绝还原"
+                  f"（可先重装客户端）")
+            return False
+        if b"__zpUpdateHint(" in restored or UPDATE_MIRRORED_RE.search(restored):
+            print(f"[!] {asar}\n    还原后仍残留注入痕迹，拒绝写入（可能被其它工具改过）")
+            return False
+        try:
+            new_size = _repack_asar(asar, {PULLER_MAIN_PATH: restored}, set())
+        except OSError as e:
+            print(f"[!] {asar}\n    文件被占用或无写入权限：{e}\n    请完全退出 ZCode 后重试")
+            return False
+        side.unlink(missing_ok=True)
+        bak.unlink(missing_ok=True)
+        _backup_meta(bak).unlink(missing_ok=True)
+        _refresh_chart_sidecar(asar)
+        print(f"[+] {asar}\n    已还原{label}（feed 回到 GitHub 原始地址，新大小 {new_size:,} 字节）")
+        return True
+
+    if not hint_ok:
+        print(f"[!] {asar}\n    未定位到更新错误归一化锚点，版本结构可能已变，拒绝盲改\n"
+              f"    锚点: {UPDATE_HINT_ANCHOR.pattern.decode()}")
+        return False
+    # 幂等：块已是当前期望内容且无残留直连 feed → 跳过
+    # ⚠️ 必须排在「有没有 feed」之前判：打完补丁后 direct_count 本来就是 0，
+    # 先判 direct_count 会把「已是最新」误报成「找不到 feed」并拒绝（实测踩过）。
+    if synced:
+        print(f"[=] {asar}\n    已打{label}（镜像 {target_mirror}，失败提示就位），跳过")
+        return True
+    # 一处 feed 都没有（既无直连也无镜像形态）= 客户端结构变了，无可改目标
+    if direct_count == 0 and cur_mirror is None:
+        print(f"[!] {asar}\n    未定位到 GitHub 更新 feed 字面量，版本结构可能已变，拒绝盲改\n"
+              f"    锚点: {UPDATE_FEED_RE.pattern.decode()}")
+        return False
+
+    # 组装新 main bundle（可反复重跑：先归一化再改，避免套娃/重复包裹）
+    #   base = 去掉本注入块后的内容（保留其它补丁的改动）
+    #   → 摘掉旧的提示包裹 → feed 包镜像前缀 → 重新包提示 → 末尾追加注入块
+    base = clean if clean is not None else main_blob
+    normalized = _hint_unwrap(base)
+    mirrored = _feed_to_mirror(normalized, target_mirror)
+    hinted = _hint_wrap(mirrored)
+    injected_main = hinted + _update_mirror_block(target_mirror)
+
+    # 落盘前自检：结果必须恰好「1 处镜像 feed、0 处直连 feed、1 处提示包裹」
+    problems = []
+    if len(UPDATE_MIRRORED_RE.findall(injected_main)) != 1:
+        problems.append(f"镜像 feed {len(UPDATE_MIRRORED_RE.findall(injected_main))} 处（期望 1）")
+    if UPDATE_FEED_RE.search(injected_main) is not None:
+        problems.append("仍有直连 GitHub 的 feed")
+    if len(UPDATE_HINT_WRAPPED.findall(injected_main)) != 1:
+        problems.append(f"提示包裹 {len(UPDATE_HINT_WRAPPED.findall(injected_main))} 处（期望 1）")
+    if problems:
+        print(f"[!] {asar}\n    {label}自检未通过：{'；'.join(problems)}，拒绝写入")
+        return False
+
+    if dry_run:
+        print(f"[~] {asar}\n    将重打包 {PULLER_MAIN_PATH}：feed → {target_mirror} + 下载失败提示"
+              f"（旧 {len(main_blob):,} → 新 {len(injected_main):,} 字节）")
+        return True
+
+    if _ensure_backup(bak, asar, version) is None:
+        return False
+
+    try:
+        new_size = _repack_asar(asar, {PULLER_MAIN_PATH: injected_main}, set())
+    except OSError as e:
+        print(f"[!] {asar}\n    文件被占用或无写入权限：{e}\n    请完全退出 ZCode 后重试")
+        return False
+    _mark_backup_patched(bak, asar)
+    rec = dict(saved or {})
+    rec.setdefault("main_path", PULLER_MAIN_PATH)
+    rec.setdefault("main_original_b64", base64.b64encode(main_blob).decode())
+    rec.update({"asar_size": new_size, "mirror": target_mirror})
+    side.write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
+    _refresh_chart_sidecar(asar)
+    print(f"[+] {asar}\n    {label}注入完成（feed → {target_mirror}，含下载失败提示）\n"
+          f"    原件备份: {bak.name} | 记录: {side.name}")
+    return True
+
+
+def process_update_mirror(asar: Path, check_only: bool, revert: bool, *,
+                          mirror: str | None = None,
+                          dry_run: bool = False, version: str | None = None) -> bool:
+    """更新下载镜像（--update-mirror）：复用客户端自带更新链路，只换 feed 基址。"""
+    return _process_update_mirror(asar, check_only, revert, mirror=mirror,
+                                  dry_run=dry_run, version=version)
+
+
 def _asar_sync_integrity(asar: Path, entry_path: str, new_bytes: bytes, *,
                          dry_run: bool = False) -> None:
     """同长度原地交换 asar 头里该条目的 integrity 记录，使记录与内容一致。
@@ -2908,6 +3235,12 @@ def main() -> int:
     ap.add_argument("--display-name", action="store_true",
                     help="把渲染层的显示名兜底字面量换成 --name 指定的名字；"
                          "不给出 --name 时强制写回 ZCodium")
+    ap.add_argument("--update-mirror", action="store_true",
+                    help="更新下载走镜像：把更新 feed 基址换成 --mirror 前缀（默认 gh-proxy.com），"
+                         "复用客户端自带 electron-updater 链路，并给下载失败文案附加提示")
+    ap.add_argument("--mirror", default=None,
+                    help=f"配合 --update-mirror：镜像前缀（默认 {DEFAULT_UPDATE_MIRROR}），"
+                         f"形如 https://gh-proxy.com/ 的 URL 前缀")
     ap.add_argument("--name", default=None,
                     help=f"配合 --display-name：目标名字（示例：{DEFAULT_DISPLAY_NAME}）。"
                          f"不给出时强制写回 ZCodium")
@@ -2941,7 +3274,7 @@ def main() -> int:
 
     asar_flags = any((args.usage_chart, args.model_width, args.tps_footer,
                       args.thought_slider, args.model_puller, args.enhance_prompt,
-                      args.display_name))
+                      args.display_name, args.update_mirror))
     mode = "检查" if args.check else ("还原" if args.revert else ("预演" if args.dry_run else "打补丁"))
     fails: list[str] = []
     results: list[tuple[str, str, bool]] = []      # (补丁名, 目标, 是否成功)
@@ -2998,6 +3331,10 @@ def main() -> int:
             (args.display_name, "品牌名替换",
              lambda a: process_display_name(a, args.check, args.revert,
                                             name=args.name, dry_run=args.dry_run)),
+            (args.update_mirror, "更新下载镜像",
+             lambda a: process_update_mirror(a, args.check, args.revert,
+                                             mirror=args.mirror,
+                                             dry_run=args.dry_run, version=version)),
         ]
         for enabled, title, fn in steps:
             if not enabled:
