@@ -4579,8 +4579,37 @@ class TestUpdateMirror(TempCase):
         补丁就会报「未定位到锚点」并拒绝执行——功能静默失效。
         """
         for tail in (b",x=1", b";x=1", b")}"):
-            sample = b"let r=t instanceof Error?t.message:String(t)" + tail
+            sample = b"function lo(t,e){let r=t instanceof Error?t.message:String(t)" + tail
             wrapped = zp._hint_wrap(sample)
             self.assertIn(b"__zpUpdateHint(", wrapped, f"未识别收尾 {tail!r}")
             self.assertEqual(zp._hint_unwrap(wrapped), sample,
                              f"收尾 {tail!r} 的包裹无法精确还原")
+
+    def test_hint_anchor_ignores_same_idiom_outside_updater(self):
+        """**回归**：`let X=<v> instanceof Error?...` 在 1.19.0 里出现在 9 个不同错误路径。
+
+        只认这个惯用式会命中 9 处，落盘自检要求「提示包裹恰好 1 处」→ 不通过 →
+        补丁被拒绝写入；看护每次退出都重试并失败，还连带触发「退出 → 失败 → 自动重启」。
+        修法是要求锚点带 updater 专属的 `function <别名>(t,e){` 前缀。
+
+        这里造一个「一个 updater 函数 + 三个同形惯用式」的 bundle，断言只包 1 处。
+        """
+        updater = (b'function lo(t,e){let r=t instanceof Error?t.message:String(t),'
+                   b'n=N.kind==="download-progress"?1:0;return n}')
+        # 三个与真实客户端同形的干扰项（日志导出、open-external、MCP 保存）
+        noise1 = b'catch(_){let R=_ instanceof Error?_.message:String(_);log(R)}'
+        noise2 = b'catch(s){let a=s instanceof Error?s.message:String(s);return{ok:!1,error:a}}'
+        noise3 = b'catch(n){let o=n instanceof Error?n.message:String(n);warn(o)}'
+        blob = b"var head=1;" + updater + noise1 + noise2 + noise3
+
+        anchors = zp.UPDATE_HINT_ANCHOR.findall(blob)
+        self.assertEqual(len(anchors), 1,
+                         f"锚点只应命中 updater 那 1 处，实际 {len(anchors)} 处")
+
+        wrapped = zp._hint_wrap(blob)
+        self.assertEqual(len(zp.UPDATE_HINT_WRAPPED.findall(wrapped)), 1,
+                         "只会包裹 updater 那一处")
+        self.assertIn(noise1, wrapped)
+        self.assertIn(noise2, wrapped)
+        self.assertIn(noise3, wrapped)
+        self.assertEqual(zp._hint_unwrap(wrapped), blob, "必须能逐字节还原")

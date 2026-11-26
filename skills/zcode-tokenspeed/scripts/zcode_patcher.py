@@ -2728,20 +2728,28 @@ UPDATE_MIRRORED_RE = re.compile(
     rb'"(https://[A-Za-z0-9.-]+(?::\d+)?/)(https://github\.com/[A-Za-z0-9_.-]+/'
     rb'[A-Za-z0-9_.-]+/releases/latest/download/)"')
 
-#: 下载失败提示的注入点：`let r=<expr>,`（错误归一化：把异常压成一行字符串）。
-#: 这句在 main bundle 里唯一（`lo()` 的入参归一化），命中就把表达式整体包一层
-#: `__zpUpdateHint(...)`，不改变既有语义。
-#: 变量名走反向引用（压缩器重命名不影响）；收尾符号接受 `,` `;` `)` —— 压缩器在不同
-#: 上下文可能把这条声明写成后续声明（逗号）、语句结束（分号）或实参位置（右括号），
-#: 只认逗号会在那种版本上静默失效（实测锚点曾只匹配逗号形态）。
-#: 分组：1=`let 名=` 2=变量名 3=` instanceof Error?<名>.message:String(<名>)` 4=收尾符号
+#: 下载失败提示的注入点：updater 的错误归一化 `function lo(t,e){let r=<expr>,`。
+#:
+#: ⚠️ 这里**必须**带 updater 专属前缀，不能只认 `let X=<var> instanceof Error?...`：
+#: 1.19.0 里那个惯用式在 9 个完全不同的错误路径都出现（日志 zip 导出、open-external、
+#: MCP 保存、web-remote-control 的 platform/workspace bridge…），只认惯用式会命中 9 处，
+#: 落盘自检「提示包裹恰好 1 处」不通过 → 补丁被拒绝写入，看护每次退出都重试并失败，
+#: 还会连带触发一轮「退出 → 失败 → 自动重启」（0.6.42 实测踩过）。
+#:
+#: 前缀分两段，各自独立选，保证跨版本仍能定位：
+#:   ① `function <别名>(t,e){` —— 压缩器重命名不影响，函数签名形态稳定；
+#:   ② 紧邻的 `let ... instanceof Error?....message:String(...)` 错误归一化。
+#: 两段之间用 `\([^)]{0,40}\)` 之类的窄通配，容忍参数名/形态的小漂移，但不跨语句。
+#: 分组：1=函数签名 2=`let 名=` 3=变量名 4=惯用式 5=收尾符号
 UPDATE_HINT_ANCHOR = re.compile(
-    rb'(let [\w$]+=)([\w$]+)( instanceof Error\?\2\.message:String\(\2\))([,;)])')
+    rb'(function [\w$]+\([\w$]+,[\w$]+\)\{)'
+    rb'(let [\w$]+=)([\w$]+)( instanceof Error\?\3\.message:String\(\3\))([,;)])')
 #: 已包过的形态（幂等判定 + 还原时摘掉包裹）。
-#: 分组：1=`let 名=` 2=`__zpUpdateHint(` 3=变量名 4=` instanceof ...` 5=`)` 6=收尾符号
+#: 分组：1=函数签名 2=`let 名=` 3=`__zpUpdateHint(` 4=变量名 5=惯用式 6=`)` 7=收尾符号
 UPDATE_HINT_WRAPPED = re.compile(
+    rb'(function [\w$]+\([\w$]+,[\w$]+\)\{)'
     rb'(let [\w$]+=)(__zpUpdateHint\()([\w$]+)'
-    rb'( instanceof Error\?\3\.message:String\(\3\))(\))([,;)])')
+    rb'( instanceof Error\?\4\.message:String\(\4\))(\))([,;)])')
 #: 手动升级地址（客户端 macOS 分支与「未找到可安装更新」文案用的同一个 URL）。
 DEFAULT_RELEASE_PAGE = "https://github.com/ZCodium-project/ZCodium/releases/latest"
 
@@ -2788,21 +2796,23 @@ def _feed_to_direct(blob: bytes) -> bytes:
 
 
 def _hint_wrap(blob: bytes) -> bytes:
-    """给错误归一化表达式包一层提示增强（已包过则原样返回）。"""
+    """给 updater 的错误归一化表达式包一层提示增强（已包过则原样返回）。"""
     if UPDATE_HINT_WRAPPED.search(blob) is not None:
         return blob
 
     def _one(match: re.Match) -> bytes:
-        return (match.group(1) + b"__zpUpdateHint(" + match.group(2)
-                + match.group(3) + b")" + match.group(4))
+        # 1=函数签名 2=`let 名=` 3=变量名 4=惯用式 5=收尾符号
+        return (match.group(1) + match.group(2) + b"__zpUpdateHint("
+                + match.group(3) + match.group(4) + b")" + match.group(5))
 
     return UPDATE_HINT_ANCHOR.sub(_one, blob)
 
 
 def _hint_unwrap(blob: bytes) -> bytes:
     """摘掉提示增强的外层包裹，恢复原始表达式。"""
+    # 1=函数签名 2=`let 名=` 3=`__zpUpdateHint(` 4=变量名 5=惯用式 6=`)` 7=收尾符号
     return UPDATE_HINT_WRAPPED.sub(
-        lambda m: m.group(1) + m.group(3) + m.group(4) + m.group(6), blob)
+        lambda m: m.group(1) + m.group(2) + m.group(4) + m.group(5) + m.group(7), blob)
 
 
 def _normalize_mirror(mirror: str | None) -> str:

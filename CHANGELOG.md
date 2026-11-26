@@ -11,6 +11,39 @@
 
 ## 本 fork 维护线（2026-10）
 
+### 0.6.43 — 修复镜像补丁在 1.19.0 上被拒绝写入
+
+**现象**：0.6.42 的「更新下载镜像」在 ZCodium 1.19.0 上从未生效。看护日志明确写着
+`[!] 更新下载镜像自检未通过：提示包裹 9 处（期望 1），拒绝写入`，而且每次完全退出
+客户端都会重试一次（约 7 秒失败）并自动重启客户端。
+
+**根因**：下载失败提示的锚点只认这个惯用式——
+
+```python
+rb'(let [\w$]+=)([\w$]+)( instanceof Error\?\2\.message:String\(\2\))([,;)])'
+```
+
+它假设「一行 `let X = v instanceof Error ? v.message : String(v)`」在主 bundle 里唯一。
+但 1.19.0 有 **9 处**同样写法：日志 zip 导出、open-external、MCP 保存、
+web-remote-control 的 platform/workspace bridge 等。落盘自检要求「提示包裹恰好 1 处」，
+条件不满足即按「不盲改」原则拒绝写入。
+
+**修复**：锚点加 updater 专属前缀，先定位函数签名再匹配惯用式：
+
+```python
+rb'(function [\w$]+\([\w$]+,[\w$]+\)\{)'    # ← 新增：updater 的 lo(t,e)
+  rb'(let [\w$]+=)([\w$]+)( instanceof Error\?\3\.message:String\(\3\))([,;)])'
+```
+
+在本机 1.19.0 上命中数从 9 降到 **1**，且正好是 `function lo(t,e){`（updater 的
+`handleAutoUpdateFailure` 入参归一化）。`_hint_wrap` / `_hint_unwrap` 的分组索引同步调整。
+
+**验证**：真实 322MB asar 副本上完成 apply / check / 幂等重跑 / revert 闭环——
+注入后 `node --check` 通过、integrity 自洽、只有 1 处被包裹（其它 8 处惯用式原样）、
+其它补丁标记保留、重复执行逐字节不变、还原后与原始完全一致。新增回归测试
+`test_hint_anchor_ignores_same_idiom_outside_updater` 用「1 个 updater + 3 个同形干扰项」
+锁死这个行为；全套 338 项测试通过。
+
 ### 0.6.42 — 新增「更新下载镜像」
 
 **需求**：客户端更新走 GitHub releases，国内经常拉不动。把更新下载统一改成经
