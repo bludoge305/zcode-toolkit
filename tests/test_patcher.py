@@ -644,6 +644,30 @@ class TestSidecarFingerprint(TempCase):
         self.assertEqual(json.loads(side.read_text(encoding="utf-8"))["asar_size"],
                          self.asar.stat().st_size)
 
+    def test_refresh_updates_enhance_sidecar_size(self):
+        """增强提示词的 sidecar 也必须跟着重打包刷新（0.6.46 修复：曾漏掉导致永远报 sidecar 无）。"""
+        side = self.asar.with_name(self.asar.name + ".enhance-patch.json")
+        side.write_text(json.dumps({"asar_size": 1, "script_entry": "x.js"}), encoding="utf-8")
+        quiet(zp._refresh_chart_sidecar, self.asar)
+        self.assertEqual(json.loads(side.read_text(encoding="utf-8"))["asar_size"],
+                         self.asar.stat().st_size)
+
+    def test_archive_backup_drops_previous_stale_archives(self):
+        """反复升级归档同一备份时只保留最新一份 stale，不再堆出几百 MB。"""
+        bak = self.tmp / "app.asar.tps.bak"
+        bak.write_bytes(b"old")
+        (self.tmp / "app.asar.tps.bak.stale-20260101-000000").write_bytes(b"x" * 100)
+        (self.tmp / "app.asar.tps.bak.stale-20260101-000000.meta.json").write_text("{}")
+        (self.tmp / "app.asar.tps.bak.meta.json").write_text("{}")
+        out = zp._archive_backup(bak)
+        self.assertIsNotNone(out)
+        left = sorted(p.name for p in self.tmp.glob("app.asar.tps.bak.stale-*"))
+        self.assertEqual(len([n for n in left if not n.endswith(".meta.json")]), 1,
+                         f"应只剩一份 stale 归档，实际：{left}")
+        self.assertIn(out.name, left)
+        self.assertFalse((self.tmp / "app.asar.tps.bak.stale-20260101-000000").exists(),
+                         "更早的 stale 归档应被清理")
+
 
 # ------------------------------------------------------------------ 注入段比对
 
@@ -1618,6 +1642,7 @@ class TestDoctor(unittest.TestCase):
     def test_auto_fix_enables_plugin(self):
         """auto_fix 必须能将 disabled 的 enabledPlugins 修复为 true。"""
         import doctor
+        import sync as _sync
         with tempfile.TemporaryDirectory() as d:
             cfg_path = Path(d) / "config.json"
             cfg_path.write_text(json.dumps({
@@ -1628,10 +1653,17 @@ class TestDoctor(unittest.TestCase):
             }), encoding="utf-8")
             orig_find = doctor._find_configs
             orig_zp = doctor._load_patcher
+            orig_states = doctor._current_states
+            orig_resolve = _sync.resolve_wanted
+            orig_start = _sync.start_watchdog
+            calls = []
             doctor._find_configs = lambda: [cfg_path]
             mock_zp = unittest.mock.MagicMock()
             mock_zp.zcode_running.return_value = True
             doctor._load_patcher = lambda: mock_zp
+            doctor._current_states = lambda: {}
+            _sync.resolve_wanted = lambda: ({}, "test")
+            _sync.start_watchdog = lambda wanted: calls.append(wanted)
             try:
                 buf = io.StringIO()
                 with contextlib.redirect_stdout(buf):
@@ -1643,6 +1675,95 @@ class TestDoctor(unittest.TestCase):
             finally:
                 doctor._find_configs = orig_find
                 doctor._load_patcher = orig_zp
+                doctor._current_states = orig_states
+                _sync.resolve_wanted = orig_resolve
+                _sync.start_watchdog = orig_start
+
+    def test_auto_fix_skips_watchdog_when_all_patches_effective(self):
+        """所有补丁都已在客户端生效时，--fix 不该再挂一个等退出的看护（下次退出白重打一遍）。"""
+        import doctor
+        import sync as _sync
+        orig_zp, orig_states = doctor._load_patcher, doctor._current_states
+        orig_resolve, orig_start = _sync.resolve_wanted, _sync.start_watchdog
+        orig_find = doctor._find_configs
+        mock_zp = unittest.mock.MagicMock()
+        mock_zp.zcode_running.return_value = True
+        calls = []
+        states = {k: "on" for k, _a, _r in _sync.PATCHES}
+        states["model_puller"] = "off"
+        wanted = {k: (k != "model_puller") for k, _a, _r in _sync.PATCHES}
+        doctor._find_configs = lambda: []
+        doctor._load_patcher = lambda: mock_zp
+        doctor._current_states = lambda: states
+        _sync.resolve_wanted = lambda: (wanted, "test")
+        _sync.start_watchdog = lambda w: calls.append(w)
+        try:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = doctor.auto_fix()
+            self.assertEqual(rc, 0)
+            self.assertEqual(calls, [], "补丁都生效了还挂看护，会在下次退出时白重打一遍")
+            self.assertIn("无需挂看护", buf.getvalue())
+        finally:
+            doctor._find_configs = orig_find
+            doctor._load_patcher = orig_zp
+            doctor._current_states = orig_states
+            _sync.resolve_wanted = orig_resolve
+            _sync.start_watchdog = orig_start
+
+    def test_auto_fix_starts_watchdog_only_for_pending(self):
+        """仍有未生效的补丁时只把待写入的那几项交给看护。"""
+        import doctor
+        import sync as _sync
+        orig_zp, orig_states = doctor._load_patcher, doctor._current_states
+        orig_resolve, orig_start = _sync.resolve_wanted, _sync.start_watchdog
+        orig_find = doctor._find_configs
+        mock_zp = unittest.mock.MagicMock()
+        mock_zp.zcode_running.return_value = True
+        calls = []
+        states = {k: "on" for k, _a, _r in _sync.PATCHES}
+        states["tps_footer"] = "off"
+        states["model_puller"] = "off"
+        wanted = {k: (k != "model_puller") for k, _a, _r in _sync.PATCHES}
+        doctor._find_configs = lambda: []
+        doctor._load_patcher = lambda: mock_zp
+        doctor._current_states = lambda: states
+        _sync.resolve_wanted = lambda: (wanted, "test")
+        _sync.start_watchdog = lambda w: calls.append(w)
+        try:
+            quiet(doctor.auto_fix)
+            self.assertEqual(len(calls), 1)
+            self.assertIn("tps_footer", calls[0])
+            self.assertNotIn("model_puller", calls[0])
+            self.assertNotIn("usage_chart", calls[0], "已生效的项不该重复排期")
+        finally:
+            doctor._find_configs = orig_find
+            doctor._load_patcher = orig_zp
+            doctor._current_states = orig_states
+            _sync.resolve_wanted = orig_resolve
+            _sync.start_watchdog = orig_start
+
+    def test_check_options_marks_only_pending_as_waiting(self):
+        """已生效的开关不能标「待写入」并吓唬用户去退出重启。"""
+        import doctor
+        orig_saved, orig_states = doctor._saved_options, doctor._current_states
+        doctor._saved_options = lambda: {"display_name": "Bludoge", "tps_footer": True}
+        doctor._current_states = lambda: {"display_name": "on", "tps_footer": "off"}
+        try:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                doctor.check_options()
+            out = buf.getvalue()
+            lines = {ln.strip() for ln in out.splitlines() if ln.strip()}
+            disp = next(ln for ln in lines if ln.startswith("品牌名替换"))
+            tps = next(ln for ln in lines if ln.startswith("TPS 状态栏"))
+            self.assertIn("已生效", disp)
+            self.assertNotIn("待写入", disp)
+            self.assertIn("待写入", tps)
+            self.assertIn("tps_footer", out.split("尚未写入客户端")[1])
+        finally:
+            doctor._saved_options = orig_saved
+            doctor._current_states = orig_states
 
     def test_manifest_version_reads_both_layouts(self):
         import doctor
@@ -4239,6 +4360,38 @@ class TestDisplayNamePatch(TempCase):
         self.assertTrue(zp.process_display_name(self.asar, False, False, name="Bludoge"))
         self.assertIn(b"`Bludoge`", self.read("out/renderer/a.js"))
 
+    def test_upgrade_rebuilds_stale_sidecar(self):
+        """客户端升级换了哈希文件名后，旧 sidecar 记录失效，重打必须按当前版本重建。"""
+        # 首次打补丁 → sidecar 记录旧文件
+        self.assertTrue(zp.process_display_name(self.asar, False, False, name="Bludoge"))
+        side = self.asar.with_name("app.asar.name-patch.json")
+        self.assertIn("out/renderer/assets/app.js", side.read_text(encoding="utf-8"))
+        # 模拟客户端升级：渲染脚本换了文件名，原值是 ZCodium
+        self.asar.unlink()
+        build_asar(self.asar, {"out/renderer/assets/app-v2.js": self.RENDERER})
+        self.assertTrue(zp.process_display_name(self.asar, False, False, name="Bludoge"))
+        recs = json.loads(side.read_text(encoding="utf-8"))["patches"]
+        self.assertEqual([r["path"] for r in recs], ["out/renderer/assets/app-v2.js"],
+                         "升级后 sidecar 必须重建为当前路径，否则 --revert 永远还原不了")
+        self.assertIn(b"`Bludoge`", self.read("out/renderer/assets/app-v2.js"))
+        # 重建后 revert 能精确还原
+        self.assertTrue(zp.process_display_name(self.asar, False, True))
+        self.assertEqual(self.read("out/renderer/assets/app-v2.js"), self.RENDERER)
+
+    def test_revert_with_stale_sidecar_does_not_claim_pristine(self):
+        """旧 sidecar 路径在当前版本不存在时，提示要说明记录已失效，不能谎称「客户端原样」。"""
+        side = self.asar.with_name("app.asar.name-patch.json")
+        side.write_text(json.dumps({"patches": [{
+            "path": "out/renderer/assets/gone.js", "asar_size": 1,
+            "original_b64": "eA==",
+        }]}), encoding="utf-8")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertTrue(zp.process_display_name(self.asar, False, True))
+        text = out.getvalue()
+        self.assertIn("旧版本的记录已失效", text)
+        self.assertNotIn("即客户端原样", text)
+
 
 # ------------------------------------------------------------------ 字符串型开关（display_name）
 # display_name 的值是「名字」而不是布尔：它既是开关又是参数。
@@ -4856,8 +5009,66 @@ class TestUpdateMirrorMultiSource(TempCase):
                          f"下载器冒烟失败：\n{r.stdout}\n{r.stderr}")
         self.assertIn("update downloader smoke OK", r.stdout)
 
+    def test_downloader_extra_smoke_via_node(self):
+        """0.6.46 行为回归：测速早停 / 假死看门狗 / 429 退避 / 进度单调 / 取消错误。"""
+        node = shutil.which("node") or shutil.which("node.exe")
+        smoke = _HERE / "update_downloader_smoke_extra.mjs"
+        if not node:
+            self.skipTest("本机没有 node，跳过额外下载器冒烟测试")
+        if not smoke.is_file():
+            self.skipTest("未找到 update_downloader_smoke_extra.mjs")
 
+        def block(name, mirrors):
+            blk = zp._update_mirror_block("http://mirror-x.test/", mirrors=mirrors,
+                                          connections=16)
+            blk = blk.replace(b"/*zp:begin:zcode-update-mirror*/", b"")
+            blk = blk.replace(b"/*zp:end:zcode-update-mirror*/", b"")
+            p = self.tmp / name
+            p.write_bytes(blk)
+            return str(p)
 
+        blocks = {
+            "speed": block("speed.mjs", [
+                {"name": "dead", "url": "http://mirror-dead.test/"},
+                {"name": "fast", "url": "http://mirror-fast.test/"}]),
+            "stall": block("stall.mjs", [
+                {"name": "stall", "url": "http://mirror-stall.test/"}]),
+            "ratelimit": block("ratelimit.mjs", [
+                {"name": "rl", "url": "http://mirror-429.test/"}]),
+            "progress": block("progress.mjs", [
+                {"name": "a", "url": "http://mirror-a.test/"},
+                {"name": "b", "url": "http://mirror-b.test/"}]),
+            "cancel": block("cancel.mjs", [
+                {"name": "cancel", "url": "http://mirror-cancel.test/"}]),
+            "single429": block("single429.mjs", [
+                {"name": "s429", "url": "http://mirror-single429.test/"}]),
+        }
+        for mode, blk in blocks.items():
+            with self.subTest(mode=mode):
+                r = subprocess.run([node, str(smoke), blk, mode],
+                                   capture_output=True, text=True, timeout=120)
+                self.assertEqual(r.returncode, 0,
+                                 f"{mode} 冒烟失败：\n{r.stdout}\n{r.stderr}")
+                self.assertIn("extra smoke OK", r.stdout)
+
+    def test_block_disables_web_installer_warning(self):
+        """disableWebInstaller 一并置 true，避免每次下载都打 electron-updater 的 warn。"""
+        self.assertTrue(quiet(zp.process_update_mirror, self.asar, False, False))
+        blob = self.main_blob().decode("utf-8")
+        self.assertIn("disableWebInstaller = true", blob)
+        self.assertIn("dispatchError", blob, "应包装 dispatchError 屏蔽取消类错误广播")
+
+    def test_downloader_constants_updated(self):
+        block = zp._update_mirror_block(zp.DEFAULT_UPDATE_MIRROR).decode()
+        self.assertIn("SPEED_TIMEOUT = 3000", block)
+        self.assertIn("STALL_TIMEOUT = 10000", block)
+        self.assertIn("RATE_LIMIT_SWITCH_AT", block)
+        self.assertIn("makeCancelledError", block)
+        self.assertIn("initCancellationError", block)
+
+    def test_start_timeout_is_not_fixed_five_seconds(self):
+        block = zp._update_mirror_block(zp.DEFAULT_UPDATE_MIRROR).decode()
+        self.assertNotIn("var SPEED_TIMEOUT = 5000;", block)
 
 class TestGithubDownloadModule(unittest.TestCase):
     """github_download.py：本地 HTTP 服务器验证测速选优/分块合并/失败切换/单流兜底。

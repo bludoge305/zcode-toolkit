@@ -229,7 +229,24 @@ def _write_backup_meta(backup: Path, original: bytes, patched: bytes | None,
 
 
 def _archive_backup(backup: Path) -> Path | None:
-    """把不再可信的旧备份改名留档（不删除），返回归档后的路径。"""
+    """把不再可信的旧备份改名留档，返回归档后的路径。
+
+    同一份备份在多次升级里会反复归档成 `.stale-*`，每个都是上百 MB 的整包副本。
+    这里在归档新的之前先清掉同一备份的旧 `.stale-*` 归档（连同 `.meta.json`），
+    只保留最新一份作废留档，避免安装目录越堆越大。
+    """
+    for old in backup.parent.glob(f"{backup.name}.stale-*"):
+        try:
+            if old.is_file():
+                old.unlink()
+        except OSError:
+            pass
+        meta_old = old.with_name(old.name + ".meta.json")
+        try:
+            if meta_old.is_file():
+                meta_old.unlink()
+        except OSError:
+            pass
     stamp = time.strftime("%Y%m%d-%H%M%S")
     target = backup.with_name(f"{backup.name}.stale-{stamp}")
     n = 1
@@ -2057,7 +2074,7 @@ def _refresh_chart_sidecar(asar: Path) -> None:
     except OSError:
         return
     for suffix in (".tps-patch.json", ".slider-patch.json", ".puller-patch.json",
-                   ".update-mirror-patch.json"):
+                   ".enhance-patch.json", ".update-mirror-patch.json"):
         side = asar.with_name(asar.name + suffix)
         if not side.is_file():
             continue
@@ -2601,12 +2618,20 @@ def _process_asar_text_patch(asar: Path, check_only: bool, revert: bool, *,
         #   表现为「有备份却还原不了」。改按路径 + 当前 header 是否仍有该条目来判断。
         saved = _load_sidecar(side)
         live_paths = {p for p, _ in _asar_walk_entries(header)}
+        had_records = bool(saved)
         saved = [r for r in saved if r.get("path") in live_paths]
         if not saved:
             cur = _describe_current_literal(_find_display_name_spans(raw, data_start, header)) \
                 if side_suffix == ".name-patch.json" else ""
-            print(f"[.] {asar}\n    {label}: 没有可用的 sidecar 备份，跳过"
-                  + (f"（当前值：{cur}，即客户端原样）" if cur else ""))
+            if had_records:
+                # 记录里的文件在当前版本已不存在（客户端升级换了哈希文件名）→ 记录失效，
+                # 此时当前值不是客户端原值，不能误称「即客户端原样」。
+                print(f"[.] {asar}\n    {label}: 没有可用的 sidecar 备份"
+                      f"（旧版本的记录已失效，重打一次补丁会按当前版本重建）"
+                      + (f"（当前值：{cur}）" if cur else ""))
+            else:
+                print(f"[.] {asar}\n    {label}: 没有可用的 sidecar 备份，跳过"
+                      + (f"（当前值：{cur}，即客户端原样）" if cur else ""))
             return True
         if dry_run:
             print(f"[~] {asar}\n    {label}: 将还原 {len(saved)} 个文件")
@@ -2665,8 +2690,18 @@ def _process_asar_text_patch(asar: Path, check_only: bool, revert: bool, *,
         print(f"[~] {asar}\n    {label}: 将重打包 {len(overwrite)} 个文件")
         return True
 
-    # sidecar 记录「改之前的原始字节」，只在首次创建（保留最早的干净副本）
-    if not side.is_file():
+    # sidecar 记录「改之前的原始字节」，首次创建；但如果旧记录里的文件在当前版本已不存在
+    # （客户端升级换了哈希文件名），继续沿用会让 --revert 永远还原不了 —— 此时按当前版本重建。
+    saved_records = []
+    if side.is_file():
+        try:
+            saved_records = _load_sidecar(side)
+        except Exception:
+            saved_records = []
+    live_paths = {p for p, _ in _asar_walk_entries(header)}
+    need_rebuild = (not side.is_file() or not saved_records
+                    or any(r.get("path") not in live_paths for r in saved_records))
+    if need_rebuild:
         records = []
         for path in overwrite:
             ent = _asar_find_entry(header, path)
@@ -2678,6 +2713,8 @@ def _process_asar_text_patch(asar: Path, check_only: bool, revert: bool, *,
             })
         side.write_text(json.dumps({"patches": records}, ensure_ascii=False),
                         encoding="utf-8")
+        if saved_records:
+            print(f"    [·] 旧 sidecar 记录已失效（升级后路径变化），已按当前版本重建")
 
     _repack_asar(asar, overwrite, set())
     print(f"[+] {asar}\n    {label}: 已写入 {len(overwrite)} 个文件（备份 {side.name}）")
@@ -3501,6 +3538,11 @@ def main() -> int:
             print(f"=== {title}，目标 {len(asars)} 处，模式：{mode} ===")
             for a in asars:
                 run_step(title, a, fn)
+        # 写入模式下再扫一次：本次归档产生的 .stale-*（升级重建备份时刚生成）
+        # 在启动时还不存在，等下次写入才清会长期占着几百 MB。
+        if not args.check and not args.dry_run and not args.revert:
+            for a in asars:
+                _auto_prune_stale(a)
 
 
     if results:

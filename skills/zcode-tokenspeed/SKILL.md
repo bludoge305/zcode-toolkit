@@ -255,7 +255,7 @@ python "<skill目录>/scripts/zcode_patcher.py" --model-puller
    - **5 个内置镜像统一配置**：唯一配置源是 `github_download.py` 的 `GITHUB_MIRRORS`——
      `https://gh-proxy.com/`、`https://ghfast.top/`、`https://gh-proxy.org/`、
      `https://ghproxy.net/`、`https://mirror.ghproxy.com/`；以后增删改镜像只改这一处。
-   - **下载前并发测速**：对全部候选镜像并发发 Range 探测（单镜像 5s 超时），按「可用且最快」排序。
+   - **下载前并发测速**：对全部候选镜像并发发 Range 探测（单镜像 3s 超时，首个可用结果出现后再等 ≤0.8s 即提前结束并中止死镜像），按「可用且最快」排序。
    - **多线程分块**：按最快镜像用 Range 请求分块下载（`--connections` 可配 16~32，默认 24，
      超界自动夹紧），分块原位写入临时文件后原子替换，支持进度回调、重试（指数退避）、
      sha512/sha256 校验与异常清理。

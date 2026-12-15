@@ -435,24 +435,75 @@ def check_options() -> bool:
         return False
     print(f"{INFO} 已保存的开关：")
     on_keys = []
+    # 只在「确实还没达到期望状态」的项上标待写入；已经写入的开关不该再吓唬人。
+    # 之前无脑给所有 on 项打「需 ZCode 完全退出后写入」，即使 --check 已显示
+    # 「已是目标内容 / 已打」，用户仍会被指向多余的退出重启。
+    states = _current_states()
+    pending = []
     for key, label in PATCH_KEYS:
         if key in saved:
             on = bool(saved[key])
-            tag = "（需 ZCode 完全退出后写入）" if on else ""
+            st = states.get(key) if states is not None else None
+            if st is None:
+                is_pending = on
+            elif key in _string_option_keys():
+                # display_name 的值是名字（空串 = 强制写回 ZCodium），只要还没到目标态就是待写入
+                is_pending = st in ("off", "stale", "unknown")
+            else:
+                is_pending = (on and st not in ("on", "na")) or (not on and st in ("on", "stale"))
+            tag = "（待写入）" if is_pending else ("（已生效）" if st == "on" else "")
             print(f"        {label:<14} {key} = {saved[key]}{tag}")
             if on:
                 on_keys.append(key)
+            if is_pending:
+                pending.append(key)
     unknown = [k for k in saved if k not in dict(PATCH_KEYS)]
     for k in unknown:
         print(f"        (未知键) {k} = {saved[k]}")
-    if on_keys:
-        repack = [k for k in on_keys if k in REPACK_KEYS]
+    if pending:
+        repack = [k for k in pending if k in REPACK_KEYS]
         extra = f"，其中 {len(repack)} 项属重打包级" if repack else ""
-        print(f"{WARN} 以上 {len(on_keys)} 项都要等 ZCode **完全退出**后由看护写入"
+        print(f"{WARN} 以上 {len(pending)} 项尚未写入客户端（待写入：{'、'.join(pending)}）"
+              f"；这些项都要等 ZCode **完全退出**后由看护写入"
               f"（客户端运行时会拒绝改写 app.asar 与 provider_config.json，"
               f"而会话钩子必然在运行中触发）{extra}；写完会自动重启 ZCode")
+    else:
+        print(f"{OK} 已保存的开启项均已在客户端生效，无需退出重打")
     print(f"{OK} 有已保存的开关")
     return True
+
+
+def _string_option_keys() -> set:
+    """字符串型开关键（display_name）——从 sync 取，避免两处漂移。"""
+    try:
+        import sync
+        return set(sync.STRING_OPTION_KEYS)
+    except Exception:
+        return set()
+
+
+def _current_states() -> dict | None:
+    """读出每个补丁当前在客户端里的状态（on / off / stale / na / unknown）。
+
+    复用 sync.py 的 check_state 与 patch_args，与真实同步链路同一套判据。
+    探测失败时返回 None（调用方退回「按保存值判断」的保守行为）。
+    """
+    try:
+        import sync
+        wanted, _ = sync.resolve_wanted()
+    except Exception:
+        return None
+    out = {}
+    try:
+        for key, args, _repack in sync.PATCHES:
+            want = wanted.get(key)
+            try:
+                out[key] = sync.check_state(sync.patch_args(key, args, want))
+            except Exception:
+                out[key] = "unknown"
+    except Exception:
+        return None
+    return out
 
 
 def check_hook(dirs: list[Path]) -> bool:
@@ -829,12 +880,34 @@ def auto_fix() -> int:
         try:
             import sync
             wanted, _ = sync.resolve_wanted()
-            sync.start_watchdog(wanted)
-            fixed_items.append("已激活后台看护 apply_after_exit.py")
+            states = _current_states() or {}
+            pending = {}
+            str_keys = _string_option_keys()
+            for key, value in wanted.items():
+                st = states.get(key)
+                if st == "na":
+                    continue
+                if st is None:
+                    pending[key] = value
+                elif key in str_keys:
+                    # 字符串型开关：无论值是名字还是空串（写回 ZCodium），没到目标态就要写
+                    if st in ("off", "stale", "unknown"):
+                        pending[key] = value
+                elif bool(value) and st in ("off", "stale", "unknown"):
+                    pending[key] = value
+                elif not bool(value) and st in ("on", "stale"):
+                    pending[key] = value
+            if pending:
+                sync.start_watchdog(pending)
+                fixed_items.append(
+                    f"已激活后台看护 apply_after_exit.py（待写入：{'、'.join(sorted(pending))}）")
+                print(f"{INFO} 提示：请在托盘图标【右键 → 退出】完全退出 ZCode 一次，")
+                print("       看护将在后台自动把补丁写进客户端并重新拉起 ZCode！")
+            else:
+                fixed_items.append("所有补丁均已在客户端生效，无需挂看护")
+                print(f"{OK} 所有补丁均已在客户端生效，未启动多余的看护进程。")
         except Exception as e:
             print(f"{BAD} 启动看护失败：{e}")
-        print(f"{INFO} 提示：请在托盘图标【右键 → 退出】完全退出 ZCode 一次，")
-        print("       看护将在后台自动把全部补丁写进客户端并重新拉起 ZCode！")
     else:
         print(f"[*] ZCode 未运行，开始直接注入全部补丁...")
         try:
