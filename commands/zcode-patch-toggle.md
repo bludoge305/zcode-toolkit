@@ -15,7 +15,7 @@ description: 逐项查看/切换 zcode-tokenspeed 的注入功能开关
 | `enhance_prompt` | 增强提示词按钮 | 客户端退出时自动应用，再启动才生效 |
 | `model_puller` | 设置页模型拉取按钮 | 客户端退出时自动应用，再启动才生效 |
 | `display_name` | 品牌名替换（空串 = **强制写回 ZCodium**；非空 = 目标名字；改名字用 `/zcode-patch-setdisplayname <名字>`） | 客户端退出时自动应用，再启动才生效 |
-| `update_mirror` | 更新下载镜像（更新检测与安装包下载走 gh-proxy.com；镜像前缀可换） | 客户端退出时自动应用，再启动才生效 |
+| `update_mirror` | 更新下载镜像（内置 5 个 GitHub 镜像测速选最快 + 16~32 连接多线程分块下载，失败自动换镜像） | 客户端退出时自动应用，再启动才生效 |
 
 **流程**：
 

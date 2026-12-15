@@ -11,6 +11,43 @@
 
 ## 本 fork 维护线（2026-10）
 
+### 0.6.45 — 更新下载：5 镜像测速选优 + 多线程分块下载
+
+**现象**：客户端 1.19.0 → 1.20.0 的更新下载走 gh-proxy 后仍然极慢（实测 10~20 KB/s，
+进度停在 0.3%~1.0%）。抓日志定位到根因：electron-updater 的**差分下载器**用单连接
+串行发 Range 请求（`download range: bytes=5719976-48516368`，11~14 KB/s），镜像本身不慢，
+慢在下载模式和单连接。
+
+**做法**：
+1. **内置 5 个 GitHub 镜像，统一配置**：`github_download.py` 的 `GITHUB_MIRRORS` 成为唯一配置源
+   （gh-proxy / ghfast / gh-proxy.org / ghproxy.net / mirror.ghproxy）；`zcode_patcher.py`
+   注入块直接引用这份配置，以后增删镜像只改一处。
+2. **下载前并发测速 + 自动切换**：每次下载前对全部候选镜像并发 Range 探测（单镜像 5s 超时），
+   按「可用且最快」排序；测速不可用或下载/校验失败时自动换下一个镜像，全部失败抛出带逐镜像
+   原因的明确错误（含「所有 GitHub 镜像测速均失败 / 所有 GitHub 镜像下载均失败」与手动下载地址）。
+3. **多线程分块下载**：新增客户端注入模板 `zcode-update-downloader.js`，接管
+   `httpExecutor.download`——16~32 连接可配（默认 24，`--connections N` 或环境变量
+   `ZCODE_UPDATE_CONNECTIONS`，超界自动夹紧），Range 分块原位写入临时文件后原子替换，
+   带进度回调、指数退避重试、sha512/sha256 校验与异常清理；同时设置
+   `disableDifferentialDownload = true` 关闭单连接串行的差分下载。
+4. **保持兼容**：feed 基址改写与下载失败提示不变；显式 `--mirror <前缀>` 仍只使用该镜像
+   （兼容旧用法、不夹带内置镜像）；幂等重跑、换镜像不叠前缀、`--revert` 逐字节还原不变；
+   `--check` 新增「候选镜像: N 个 | 连接数: N」信息，原有措辞保留供 sync 状态判定。
+5. **插件补充**：`github_download.py` 也可独立作 CLI 使用（`--list-mirrors` / `--speed-test` /
+   `--connections`），纯标准库实现。
+
+**接入位置**：`zcode_patcher.py --update-mirror`（新增 `--connections`）、`github_download.py`、
+`zcode-update-downloader.js`；注入块自动探测 main bundle 里 autoUpdater / logger 的压缩别名
+（`autoUpdater:Ie`、`var b={debug:i((...`）并代入模板，不依赖写死变量名。
+
+**验证**：新增 `tests/update_downloader_smoke.mjs`（本地 HTTP 服务器 + mock httpExecutor，
+覆盖测速选优、分块合并、校验失败切换镜像、全失败报错、取消 `cancelled`、非 GitHub 透传、
+连接数夹紧）与 Python 单测（5 镜像配置、连接数夹紧、别名探测、node --check、github_download
+分块/切换/单流兜底）。真实 322MB asar 副本闭环：注入后 `node --check` 通过、5 镜像/24 连接
+写入、幂等重跑逐字节不变、显式 `--mirror` 不含 gh-proxy、`--connections 99` 夹紧到 32、
+还原后与原始逐字节一致且其它补丁标记保留。全套 358 项测试通过（6 项 POSIX 专用用例在
+Windows 上跳过）。
+
 ### 0.6.44 — 打补丁前自动清理失效归档 + 修好看护默认任务里的死参数
 
 两处改动，都不改变任何已有功能的行为。

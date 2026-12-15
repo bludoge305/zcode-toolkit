@@ -74,6 +74,12 @@ except ImportError:                    # 被别处 import 时脚本目录可能�
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from _console import bad_mark, no_window_kwargs, ok_mark, safe_stdio
 
+try:                                   # GitHub 下载镜像统一配置的唯一来源
+    import github_download as _ghdl
+except ImportError:                    # 理论上同目录必然存在；缺失时退回内置常量
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import github_download as _ghdl
+
 # ---------------------------------------------------------------- 客户端身份
 # 本工具同时支持两个 Electron 客户端发行版：
 #   ZCode  —— 上游原版，进程 ZCode.exe / 数据目录 ~/.zcode
@@ -2727,20 +2733,30 @@ def process_display_name(asar: Path, check_only: bool, revert: bool, *,
 
 # ---------------------------------------------------------------- 更新下载镜像
 # 客户端自带完整更新链路：electron-updater + generic provider，检测读 `<feed>/latest.yml`，
-# 下载/安装交给 electron-updater（差分失败会自动回退全量）。这里**不重复实现**任何一步，
-# 只做两件事，都落在 out/main/index.js（主进程 bundle，ESM）上：
+# 下载/安装交给 electron-updater。这里在 out/main/index.js（主进程 bundle，ESM）上做三件事：
 #
 #   ① feed 基址改写：`https://github.com/<owner>/<repo>/releases/latest/download/`
-#      → `https://gh-proxy.com/https://github.com/<owner>/<repo>/releases/latest/download/`
+#      → `<镜像前缀>https://github.com/<owner>/<repo>/releases/latest/download/`
 #      这条常量是 updater 的兜底 feed（启动参数 --zcode-update-feed-url / 环境变量
 #      ZCODE_UPDATE_FEED_URL 仍是更高优先级的官方覆盖入口，不动它）。
 #      latest.yml 里的下载项是**相对路径**（实测 `url: ZCodium-1.19.0-win-x64.exe`），
 #      electron-updater 用 `new URL(relative, baseUrl)` 解析，因此改基址即可让
 #      latest.yml、安装包、.blockmap 全部走镜像，不必逐个改写。
 #
-#   ② 下载失败提示：客户端把错误原样透传给界面（message 取 exception.message），
+#   ② 多线程分块下载器（0.6.45 新增）：接管 electron-updater 的安装包下载
+#      （httpExecutor.download），每次下载前对全部内置镜像并发测速，选最快的可用镜像，
+#      用 16~32 个连接做 Range 分块下载（分块原位写入临时文件后原子替换），测速/下载失败
+#      自动切换下一个镜像，全部失败抛出带逐镜像原因的明确错误。同时关闭差分下载
+#      （disableDifferentialDownload = true）：差分下载器是单连接串行 Range 请求，
+#      实测只有 10~20KB/s，是「下了一点很慢」的根因。下载器代码在
+#      zcode-update-downloader.js，注入时作为标记块的一部分写进 main bundle 末尾。
+#
+#   ③ 下载失败提示：客户端把错误原样透传给界面（message 取 exception.message），
 #      于是用户只看到一句 "net::ERR_..."。补丁在 `message` 取值处包一层，
 #      附加镜像专属提示（重试 / 手动升级地址），不改变既有错误文案与状态机。
+#
+# 镜像列表统一来自 github_download.GITHUB_MIRRORS（5 个内置镜像的唯一配置源）；
+# 连接数默认 DEFAULT_CONNECTIONS，可用 --connections 覆盖（16~32，超界夹紧）。
 #
 # 为什么用「注入语句 + 标记定界」而不是同长度字节替换：
 #   feed 常量前后长度不同（加前缀），且以后可能换镜像地址——重打包级链路
@@ -2753,6 +2769,15 @@ UPDATE_MIRROR_BLOCK = "zcode-update-mirror"
 #: 可用 --mirror 换成任意同形态的反代（例如自建 `https://proxy.example.com/`）。
 DEFAULT_UPDATE_MIRROR = "https://gh-proxy.com/"
 
+#: 内置镜像列表（统一配置源在 github_download.GITHUB_MIRRORS）。
+UPDATE_MIRRORS = tuple(
+    {"name": str(m["name"]), "url": str(m["url"])} for m in _ghdl.GITHUB_MIRRORS)
+DEFAULT_UPDATE_CONNECTIONS = int(_ghdl.DEFAULT_CONNECTIONS)
+MIN_UPDATE_CONNECTIONS = int(_ghdl.MIN_CONNECTIONS)
+MAX_UPDATE_CONNECTIONS = int(_ghdl.MAX_CONNECTIONS)
+#: 下载器模板（与 zcode_patcher.py 同目录；注入时替换 __ZP_UPDATER__ / __ZP_LOGGER__）
+UPDATE_DOWNLOADER_TEMPLATE = "zcode-update-downloader.js"
+
 #: 官方发行仓库的 releases 下载基址（兜底 feed）。只匹配 releases/latest/download 这一形态，
 #: 其它 GitHub 链接（issue、官网、页面地址）一律不动。
 UPDATE_FEED_RE = re.compile(
@@ -2761,6 +2786,11 @@ UPDATE_FEED_RE = re.compile(
 UPDATE_MIRRORED_RE = re.compile(
     rb'"(https://[A-Za-z0-9.-]+(?::\d+)?/)(https://github\.com/[A-Za-z0-9_.-]+/'
     rb'[A-Za-z0-9_.-]+/releases/latest/download/)"')
+#: 主 bundle 里 autoUpdater 的别名：`var{autoUpdater:Ie}=Ik` → Ie（压缩器改名后仍能定位）。
+UPDATE_UPDATER_RE = re.compile(rb'autoUpdater\s*:\s*([A-Za-z_$][\w$]*)')
+#: 主进程 logger 的别名：`var b={debug:...,info:...}`（压缩器改名后按字面量 info 方法定位）。
+UPDATE_LOGGER_RE = re.compile(
+    rb'(?:var|let|const)\s+([A-Za-z_$][\w$]*)\s*=\s*\{\s*debug\s*:\s*i\(\(\.\.\.')
 
 #: 下载失败提示的注入点：updater 的错误归一化 `function lo(t,e){let r=<expr>,`。
 #:
@@ -2788,8 +2818,50 @@ UPDATE_HINT_WRAPPED = re.compile(
 DEFAULT_RELEASE_PAGE = "https://github.com/ZCodium-project/ZCodium/releases/latest"
 
 
-def _update_mirror_block(mirror: str) -> bytes:
-    """生成注入块：镜像地址常量 + 失败提示函数。
+def _update_downloader_js(updater_alias: str = "Ie", logger_alias: str = "b") -> str:
+    """读取多线程下载器模板，并代入客户端里 autoUpdater / logger 的实际别名。"""
+    tpl_path = Path(__file__).resolve().parent / UPDATE_DOWNLOADER_TEMPLATE
+    text = tpl_path.read_text(encoding="utf-8")
+    text = re.sub(r"\b__ZP_UPDATER__\b", updater_alias, text)
+    text = re.sub(r"\b__ZP_LOGGER__\b", logger_alias, text)
+    return text
+
+
+def _detect_updater_alias(blob: bytes) -> str:
+    """从 main bundle 里定位 autoUpdater 的压缩别名（`var{autoUpdater:Ie}=Ik`）。"""
+    m = UPDATE_UPDATER_RE.search(blob or b"")
+    return m.group(1).decode("ascii") if m else "Ie"
+
+
+def _detect_logger_alias(blob: bytes) -> str:
+    """从 main bundle 里定位主进程 logger 的压缩别名（`var b={debug:i((...`）。"""
+    m = UPDATE_LOGGER_RE.search(blob or b"")
+    return m.group(1).decode("ascii") if m else "b"
+
+
+def _update_mirrors(mirror: str | None, target_mirror: str) -> list[dict]:
+    """候选镜像列表：默认用统一配置里的全部内置镜像；显式 --mirror 时只用它。"""
+    if mirror is not None and str(mirror).strip():
+        return [{"name": "custom", "url": target_mirror}]
+    return [dict(m) for m in UPDATE_MIRRORS]
+
+
+def _normalize_connections(value) -> int:
+    """连接数规范到 16~32：空值用默认值，超界夹紧，非整数报错。"""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return DEFAULT_UPDATE_CONNECTIONS
+    try:
+        n = int(str(value).strip())
+    except (TypeError, ValueError):
+        raise ValueError(f"连接数必须是整数：{value!r}")
+    return max(MIN_UPDATE_CONNECTIONS, min(MAX_UPDATE_CONNECTIONS, n))
+
+
+def _update_mirror_block(mirror: str, *, mirrors: list[dict] | None = None,
+                         connections: int | None = None,
+                         updater_alias: str = "Ie",
+                         logger_alias: str = "b") -> bytes:
+    """生成注入块：镜像/连接数常量 + 失败提示函数 + 多线程分块下载器。
 
     追加在 main bundle **末尾**（不插进任何既有语句中间）。函数声明在模块顶层会被提升，
     因此前面已有的代码在运行期调用它时它一定已定义；`const` 只被该函数体引用，
@@ -2797,11 +2869,18 @@ def _update_mirror_block(mirror: str) -> bytes:
     """
     m = json.dumps(mirror, ensure_ascii=False)
     page = json.dumps(DEFAULT_RELEASE_PAGE, ensure_ascii=False)
+    mirror_list = mirrors if mirrors is not None else _update_mirrors(None, mirror)
+    ms = json.dumps(mirror_list, ensure_ascii=False)
+    conn = int(connections if connections is not None
+               else DEFAULT_UPDATE_CONNECTIONS)
+    downloader = _update_downloader_js(updater_alias, logger_alias)
     # 前导 `\n;` 必须在**标记块内部**：它既是与前一语句的安全分隔（bundle 末尾可能不是
     # 分号结尾），也保证摘除本块时把它一起带走——否则每次还原都会留下一个多余的空语句，
     # 幂等重建与精确还原都会失配（实测踩过）。
     body = f'''
 ;const __ZP_MIRROR__={m};
+const __ZP_MIRRORS__={ms};
+const __ZP_CONNECTIONS__={conn};
 const __ZP_RELEASE_PAGE__={page};
 function __zpUpdateHint(v){{
 try{{
@@ -2812,6 +2891,7 @@ return v+"（本次更新经镜像下载；若仍失败可重试，或手动到 
 }}catch(_){{}}
 return v;
 }}
+{downloader}
 '''.encode()
     return _wrap_block(UPDATE_MIRROR_BLOCK, body)
 
@@ -2865,7 +2945,11 @@ def _normalize_mirror(mirror: str | None) -> str:
     return raw if raw.endswith("/") else raw + "/"
 
 
-def _update_mirror_state(blob: bytes | None, mirror: str):
+def _update_mirror_state(blob: bytes | None, mirror: str, *,
+                         mirrors: list[dict] | None = None,
+                         connections: int | None = None,
+                         updater_alias: str = "Ie",
+                         logger_alias: str = "b"):
     """判定注入状态，返回 (has_block, synced, clean, direct_count)。
 
     has_block    —— 标记块存在（说明本补丁写过）
@@ -2875,7 +2959,8 @@ def _update_mirror_state(blob: bytes | None, mirror: str):
     """
     if blob is None:
         return False, False, None, 0
-    want = _update_mirror_block(mirror)
+    want = _update_mirror_block(mirror, mirrors=mirrors, connections=connections,
+                                updater_alias=updater_alias, logger_alias=logger_alias)
     span = _block_span(blob, UPDATE_MIRROR_BLOCK)
     clean = None
     if span is not None:
@@ -2889,11 +2974,14 @@ def _update_mirror_state(blob: bytes | None, mirror: str):
 
 def _process_update_mirror(asar: Path, check_only: bool, revert: bool, *,
                            mirror: str | None = None,
+                           connections: int | None = None,
                            dry_run: bool = False, version: str | None = None) -> bool:
-    """更新下载镜像（--update-mirror）：feed 基址换镜像 + 下载失败提示。
+    """更新下载镜像（--update-mirror）：feed 基址换镜像 + 多线程分块下载 + 下载失败提示。
 
-    复用客户端自带的 electron-updater 链路，只改 feed 基址并给失败文案附加提示：
+    复用客户端自带的 electron-updater 链路：
       * feed 基址：GitHub releases 原始地址 → `<镜像前缀><原始地址>`
+      * 多线程下载：接管 httpExecutor.download，测速选最快镜像 + 16~32 连接分块下载，
+        失败自动切换镜像；同时关闭单连接串行的差分下载
       * 失败提示：错误归一化表达式外包一层，附加「可重试 / 手动下载」说明
     """
     label = "更新下载镜像"
@@ -2901,6 +2989,7 @@ def _process_update_mirror(asar: Path, check_only: bool, revert: bool, *,
     bak = asar.with_name(asar.name + ".update-mirror.bak")
     try:
         target_mirror = _normalize_mirror(mirror)
+        target_connections = _normalize_connections(connections)
     except ValueError as e:
         print(f"[!] {e}")
         return False
@@ -2917,7 +3006,13 @@ def _process_update_mirror(asar: Path, check_only: bool, revert: bool, *,
         print(f"[!] {asar}\n    未找到 {PULLER_MAIN_PATH}，版本结构可能已变，跳过")
         return False
     main_blob = _asar_entry_bytes(raw, data_start, ent)
-    has_block, synced, clean, direct_count = _update_mirror_state(main_blob, target_mirror)
+    target_mirrors = _update_mirrors(mirror, target_mirror)
+    updater_alias = _detect_updater_alias(main_blob)
+    logger_alias = _detect_logger_alias(main_blob)
+    has_block, synced, clean, direct_count = _update_mirror_state(
+        main_blob, target_mirror, mirrors=target_mirrors,
+        connections=target_connections, updater_alias=updater_alias,
+        logger_alias=logger_alias)
     hint_ok = (UPDATE_HINT_ANCHOR.search(main_blob) is not None
                or UPDATE_HINT_WRAPPED.search(main_blob) is not None)
 
@@ -2938,16 +3033,18 @@ def _process_update_mirror(asar: Path, check_only: bool, revert: bool, *,
 
     if check_only:
         back = f"sidecar: {'有' if saved else '无'} | 备份: {'有' if bak.is_file() else '无'}"
+        extra = (f"候选镜像: {len(target_mirrors)} 个 | 连接数: {target_connections} | "
+                 f"失败提示: {'有' if hint_ok else '无'}")
         if synced:
             print(f"[*] {asar}\n    {label}: 已打 | 镜像: {cur_mirror or target_mirror} | "
-                  f"失败提示: {'有' if hint_ok else '无'} | {back}")
+                  f"{extra} | {back}")
         elif has_block or cur_mirror:
             print(f"[*] {asar}\n    {label}: 已打（含旧版组件，重跑可自动更新）| "
                   f"镜像: {cur_mirror or '未知'} → 期望 {target_mirror} | "
-                  f"失败提示: {'有' if hint_ok else '无'} | {back}")
+                  f"{extra} | {back}")
         elif direct_count:
             print(f"[*] {asar}\n    {label}: 未打 | feed 仍指向 GitHub 原始地址"
-                  f"（{direct_count} 处）| 目标镜像: {target_mirror} | {back}")
+                  f"（{direct_count} 处）| 目标镜像: {target_mirror} | {extra} | {back}")
         else:
             print(f"[*] {asar}\n    {label}: 未打（未定位到更新 feed，客户端结构可能已变）| {back}")
         return True
@@ -3008,7 +3105,9 @@ def _process_update_mirror(asar: Path, check_only: bool, revert: bool, *,
     normalized = _hint_unwrap(base)
     mirrored = _feed_to_mirror(normalized, target_mirror)
     hinted = _hint_wrap(mirrored)
-    injected_main = hinted + _update_mirror_block(target_mirror)
+    injected_main = hinted + _update_mirror_block(
+        target_mirror, mirrors=target_mirrors, connections=target_connections,
+        updater_alias=updater_alias, logger_alias=logger_alias)
 
     # 落盘前自检：结果必须恰好「1 处镜像 feed、0 处直连 feed、1 处提示包裹」
     problems = []
@@ -3023,8 +3122,9 @@ def _process_update_mirror(asar: Path, check_only: bool, revert: bool, *,
         return False
 
     if dry_run:
-        print(f"[~] {asar}\n    将重打包 {PULLER_MAIN_PATH}：feed → {target_mirror} + 下载失败提示"
-              f"（旧 {len(main_blob):,} → 新 {len(injected_main):,} 字节）")
+        print(f"[~] {asar}\n    将重打包 {PULLER_MAIN_PATH}：feed → {target_mirror} + "
+              f"多线程分块下载（{len(target_mirrors)} 个候选镜像，{target_connections} 连接）"
+              f" + 下载失败提示（旧 {len(main_blob):,} → 新 {len(injected_main):,} 字节）")
         return True
 
     if _ensure_backup(bak, asar, version) is None:
@@ -3039,19 +3139,24 @@ def _process_update_mirror(asar: Path, check_only: bool, revert: bool, *,
     rec = dict(saved or {})
     rec.setdefault("main_path", PULLER_MAIN_PATH)
     rec.setdefault("main_original_b64", base64.b64encode(main_blob).decode())
-    rec.update({"asar_size": new_size, "mirror": target_mirror})
+    rec.update({"asar_size": new_size, "mirror": target_mirror,
+                "mirrors": target_mirrors, "connections": target_connections})
     side.write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
     _refresh_chart_sidecar(asar)
-    print(f"[+] {asar}\n    {label}注入完成（feed → {target_mirror}，含下载失败提示）\n"
+    print(f"[+] {asar}\n    {label}注入完成（feed → {target_mirror}，"
+          f"{len(target_mirrors)} 个候选镜像测速 + {target_connections} 连接分块下载，"
+          f"含下载失败提示）\n"
           f"    原件备份: {bak.name} | 记录: {side.name}")
     return True
 
 
 def process_update_mirror(asar: Path, check_only: bool, revert: bool, *,
                           mirror: str | None = None,
+                          connections: int | None = None,
                           dry_run: bool = False, version: str | None = None) -> bool:
-    """更新下载镜像（--update-mirror）：复用客户端自带更新链路，只换 feed 基址。"""
+    """更新下载镜像（--update-mirror）：feed 换镜像 + 多线程分块下载 + 失败提示。"""
     return _process_update_mirror(asar, check_only, revert, mirror=mirror,
+                                  connections=connections,
                                   dry_run=dry_run, version=version)
 
 
@@ -3280,11 +3385,16 @@ def main() -> int:
                     help="把渲染层的显示名兜底字面量换成 --name 指定的名字；"
                          "不给出 --name 时强制写回 ZCodium")
     ap.add_argument("--update-mirror", action="store_true",
-                    help="更新下载走镜像：把更新 feed 基址换成 --mirror 前缀（默认 gh-proxy.com），"
-                         "复用客户端自带 electron-updater 链路，并给下载失败文案附加提示")
+                    help="更新下载走镜像：把更新 feed 基址换成 --mirror 前缀（默认内置 5 个镜像），"
+                         "并接管安装包下载为测速选优 + 多线程分块（16~32 连接），"
+                         "给下载失败文案附加提示")
     ap.add_argument("--mirror", default=None,
-                    help=f"配合 --update-mirror：镜像前缀（默认 {DEFAULT_UPDATE_MIRROR}），"
-                         f"形如 https://gh-proxy.com/ 的 URL 前缀")
+                    help=f"配合 --update-mirror：只用这一个镜像前缀（默认使用内置 5 个镜像："
+                         f"{' / '.join(m['url'] for m in UPDATE_MIRRORS)}）")
+    ap.add_argument("--connections", default=None,
+                    help=f"配合 --update-mirror：分块下载并发连接数 "
+                         f"{MIN_UPDATE_CONNECTIONS}~{MAX_UPDATE_CONNECTIONS}"
+                         f"（默认 {DEFAULT_UPDATE_CONNECTIONS}，超界自动夹紧）")
     ap.add_argument("--name", default=None,
                     help=f"配合 --display-name：目标名字（示例：{DEFAULT_DISPLAY_NAME}）。"
                          f"不给出时强制写回 ZCodium")
@@ -3382,6 +3492,7 @@ def main() -> int:
             (args.update_mirror, "更新下载镜像",
              lambda a: process_update_mirror(a, args.check, args.revert,
                                              mirror=args.mirror,
+                                             connections=args.connections,
                                              dry_run=args.dry_run, version=version)),
         ]
         for enabled, title, fn in steps:

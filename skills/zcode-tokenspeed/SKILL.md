@@ -1,6 +1,6 @@
 ---
 name: zcode-tokenspeed
-description: "[仅手动调用，禁止自动触发] ZCodium / ZCode 客户端本地补丁注入工具：①用量页去截断（趋势图/饼图全量）②模型弹窗加宽 ③TPS 状态栏（输入框统计条：本轮指标+会话累计）④思考强度吸附滑条 ⑤增强提示词按钮（一键润色输入框草稿，右键可选润色所用模型）⑥设置页一键模型拉取按钮 ⑦品牌名替换（改界面显示名，无参写回 ZCodium）⑧更新下载镜像（GitHub 更新链接统一走 gh-proxy.com）。全部幂等、可 --check、可 --revert 精确还原。只有当用户明确要求执行本 skill、或明确点名「zcode-tokenspeed」时才加载；用户只是泛泛提到用量图、状态栏、补丁等话题时，一律不要自动触发本 skill。"
+description: "[仅手动调用，禁止自动触发] ZCodium / ZCode 客户端本地补丁注入工具：①用量页去截断（趋势图/饼图全量）②模型弹窗加宽 ③TPS 状态栏（输入框统计条：本轮指标+会话累计）④思考强度吸附滑条 ⑤增强提示词按钮（一键润色输入框草稿，右键可选润色所用模型）⑥设置页一键模型拉取按钮 ⑦品牌名替换（改界面显示名，无参写回 ZCodium）⑧更新下载镜像（内置 5 个 GitHub 镜像测速选优 + 16~32 连接多线程分块下载）。全部幂等、可 --check、可 --revert 精确还原。只有当用户明确要求执行本 skill、或明确点名「zcode-tokenspeed」时才加载；用户只是泛泛提到用量图、状态栏、补丁等话题时，一律不要自动触发本 skill。"
 
 ---
 
@@ -98,7 +98,7 @@ python "<skill目录>/scripts/doctor.py" --where  # 只查「插件装在哪」+
 | 增强提示词按钮 | `--enhance-prompt` | 开 | 客户端退出时自动应用，**再启动**才生效（两次启停） |
 | 设置页模型拉取按钮 | `--model-puller` | 开 | 客户端退出时自动应用，**再启动**才生效（两次启停） |
 | 界面显示名称 | `--display-name --name <名字>` | **空串**（= 强制写回 ZCodium） | 值是名字本身（字符串型开关）；客户端退出时自动应用；空串表示「无参语义」：目标固定为 ZCodium |
-| 更新下载镜像 | `--update-mirror [--mirror <前缀>]` | 开 | 客户端退出时自动应用，**再启动**才生效（两次启停） |
+| 更新下载镜像 | `--update-mirror [--mirror <前缀>] [--connections N]` | 开 | 客户端退出时自动应用，**再启动**才生效（两次启停） |
 
 行为约定（`scripts/sync.py`，由 SessionStart hook 调用）：
 
@@ -229,7 +229,7 @@ python "<skill目录>/scripts/zcode_patcher.py" --model-puller
 | **增强提示词** | 输入框旁一键润色草稿（可恢复原文）；**右键**弹出菜单选择使用哪个模型 | `python zcode_patcher.py --enhance-prompt [--check/--revert]` | app.asar（重打包级：renderer 脚本 + index.html + preload 桥 + main IPC） |
 | 模型拉取按钮 | 设置页一键拉取/勾选模型 | `python zcode_patcher.py --model-puller [--check/--revert]` | app.asar（重打包级：renderer 脚本 + index.html + preload 桥 + main IPC） |
 | **界面显示名称** | 改界面左下角显示名（不传 `--name` 则强制写回 ZCodium） | `python zcode_patcher.py --display-name --name "<名字>" [--check/--revert]` | app.asar（重打包级：按表达式上下文定位并替换字面量） |
-| **更新下载镜像** | 更新检测与安装包下载改走 gh-proxy（GitHub 链接自动加镜像前缀），失败提示可重试/手动下载 | `python zcode_patcher.py --update-mirror [--mirror <前缀>] [--check/--revert]` | app.asar（重打包级：改写 main bundle 的 feed 字面量 + 包一层错误提示） |
+| **更新下载镜像** | 更新检测与安装包下载走内置 5 个 GitHub 镜像（测速选最快 + 16~32 连接多线程分块下载，失败自动换镜像），失败提示可重试/手动下载 | `python zcode_patcher.py --update-mirror [--mirror <前缀>] [--connections N] [--check/--revert]` | app.asar（重打包级：改写 main bundle 的 feed 字面量 + 注入多线程分块下载器 + 包一层错误提示） |
 
 > **界面显示名称是字符串型开关**：配置项 `display_name` 的值就是目标名字
 > （`plugins.options[...].display_name = "Bludoge"`）。
@@ -242,23 +242,38 @@ python "<skill目录>/scripts/zcode_patcher.py" --model-puller
 
 ### 更新下载镜像（`--update-mirror`）
 
-**复用客户端自带的整条更新链路**，不重新实现检测/下载/安装：客户端走 `electron-updater` 的
-generic provider，检测读 `<feed>/latest.yml`，下载与安装都由 electron-updater 负责
-（差分下载失败会自动回退全量）。补丁只做两件事，都在 `out/main/index.js`：
+**复用客户端自带的更新链路**（`electron-updater` 的 generic provider：检测读 `<feed>/latest.yml`，
+安装由 electron-updater 负责），在 `out/main/index.js` 上做三件事：
 
 1. **换 feed 基址**：`https://github.com/<owner>/<repo>/releases/latest/download/`
-   → `https://gh-proxy.com/https://github.com/<owner>/<repo>/releases/latest/download/`。
+   → `<镜像前缀>https://github.com/<owner>/<repo>/releases/latest/download/`。
    `latest.yml` 里的下载项是**相对路径**（实测 `url: ZCodium-1.19.0-win-x64.exe`，
-   另有 `.blockmap` 供差分下载），electron-updater 用 `new URL(relative, baseUrl)` 解析，
+   另有 `.blockmap`），electron-updater 用 `new URL(relative, baseUrl)` 解析，
    所以改基址就能让 yml、安装包、blockmap 全部走镜像，不必逐个改写。
-2. **加失败提示**：客户端把异常压成一行字符串透传给界面（`let r=t instanceof Error?t.message:String(t)`），
+2. **多线程分块下载器（0.6.45）**：接管 electron-updater 的 `httpExecutor.download`
+   （注入脚本 `zcode-update-downloader.js`，随标记块写进 main bundle 末尾）：
+   - **5 个内置镜像统一配置**：唯一配置源是 `github_download.py` 的 `GITHUB_MIRRORS`——
+     `https://gh-proxy.com/`、`https://ghfast.top/`、`https://gh-proxy.org/`、
+     `https://ghproxy.net/`、`https://mirror.ghproxy.com/`；以后增删改镜像只改这一处。
+   - **下载前并发测速**：对全部候选镜像并发发 Range 探测（单镜像 5s 超时），按「可用且最快」排序。
+   - **多线程分块**：按最快镜像用 Range 请求分块下载（`--connections` 可配 16~32，默认 24，
+     超界自动夹紧），分块原位写入临时文件后原子替换，支持进度回调、重试（指数退避）、
+     sha512/sha256 校验与异常清理。
+   - **自动切换镜像**：测速不可用或下载/校验失败时自动换下一个镜像；全部失败抛出带逐镜像原因
+     的明确错误（含「所有 GitHub 镜像测速均失败 / 所有 GitHub 镜像下载均失败」与手动下载地址）。
+   - **关闭差分下载**（`disableDifferentialDownload = true`）：electron-updater 的差分下载器是
+     单连接串行 Range 请求，实测只有 10~20KB/s（「下了一点很慢」的根因），因此改为整包多线程下载。
+   - 运行时可用环境变量 `ZCODE_UPDATE_CONNECTIONS` 覆盖连接数（同样夹紧到 16~32）。
+3. **加失败提示**：客户端把异常压成一行字符串透传给界面（`let r=t instanceof Error?t.message:String(t)`），
    补丁把这句表达式包一层，对**下载/网络类**错误追加「可重试，或手动到 releases 页下载安装包」；
    普通业务错误与既有状态机完全不受影响。
 
 要点：
 
-- **镜像地址可换**：`--mirror https://your-proxy/`（默认 `https://gh-proxy.com/`，会自动补尾斜杠）。
+- **镜像地址可换（兼容旧用法）**：`--mirror https://your-proxy/` 时只用这一个镜像（自动补尾斜杠，
+  不再夹带内置 5 个镜像）；默认不传 `--mirror` 则用内置 5 个镜像测速选优。
   非法值（非 http(s)、含空白/引号）直接拒绝，不会写进 asar。
+- **连接数**：`--connections 16..32`（默认 24，超界夹紧，非整数拒绝）。
 - **只认 `releases/latest/download` 形态**：issue、官网、页面地址等其它 GitHub 链接一律不动。
 - **幂等可重跑**：换镜像地址时先剥旧前缀再包新的，不会叠成 `proxyA/proxyB/github`；提示包裹也不会套两层。
 - **精确还原**：`--revert` 摘除标记块、摘掉提示包裹、剥掉镜像前缀，`out/main/index.js` 逐字节回到原样；
@@ -266,6 +281,7 @@ generic provider，检测读 `<feed>/latest.yml`，下载与安装都由 electro
 - **官方覆盖入口仍优先**：启动参数 `--zcode-update-feed-url` 与环境变量 `ZCODE_UPDATE_FEED_URL`
   在客户端里优先级高于这条兜底常量，本补丁不改它们。
 - 落盘前有自检：结果必须是「1 处镜像 feed、0 处直连、1 处提示包裹」，否则拒绝写入。
+- `--check` 会报告候选镜像数量与连接数（如 `候选镜像: 5 个 | 连接数: 24 | 失败提示: 有`）。
 
 两个及以上功能可一次执行：`python zcode_patcher.py --usage-chart --model-width --tps-footer --thought-slider --model-puller`。
 全部功能一条命令：`python zcode_patcher.py --all [--check/--revert]`（等价于写全上表所有补丁参数）。

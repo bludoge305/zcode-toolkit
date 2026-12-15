@@ -4696,3 +4696,353 @@ class TestUpdateMirror(TempCase):
         self.assertIn(noise2, wrapped)
         self.assertIn(noise3, wrapped)
         self.assertEqual(zp._hint_unwrap(wrapped), blob, "必须能逐字节还原")
+
+
+# ---------------------------------------------------------------- 0.6.45 更新下载增强
+
+class TestUpdateMirrorMultiSource(TempCase):
+    """0.6.45：5 个内置镜像统一配置 + 16~32 连接多线程分块下载器。
+
+    这些断言锁住的是「配置源唯一」「连接数夹紧」「显式 --mirror 不出内置镜像」
+    「注入块是合法 JS」这几条边界——任何一条回退都会让更新下载重新变慢或静默失效。
+    """
+
+    FEED = b'https://github.com/ZCodium-project/ZCodium/releases/latest/download/'
+    MAIN = (b'var{autoUpdater:Ie}=Ik;'
+            b'var b={debug:i((...t)=>{},"debug"),info:i((...t)=>{},"info")};'
+            b'var Dk="' + FEED + b'";'
+            b'function iI(t){let e=t||Dk;Ie.setFeedURL({provider:"generic",url:e})}'
+            b'function lo(t,e){let r=t instanceof Error?t.message:String(t),n=r.length;return n}'
+            b'var tail=1;')
+
+    def setUp(self):
+        super().setUp()
+        self.asar = self.tmp / "app.asar"
+        build_asar(self.asar, {"out/main/index.js": self.MAIN,
+                               "out/renderer/index.html": b"<body></body>"})
+
+    def main_blob(self) -> bytes:
+        return read_entry(self.asar, "out/main/index.js")
+
+    def test_default_block_embeds_all_five_unified_mirrors(self):
+        """默认注入块必须原样包含统一配置源里的 5 个镜像（以后换镜像只改 github_download）。"""
+        import github_download as gh
+        block = zp._update_mirror_block(zp.DEFAULT_UPDATE_MIRROR).decode()
+        self.assertEqual(len(gh.GITHUB_MIRRORS), 5, "内置镜像数量应为 5")
+        for m in gh.GITHUB_MIRRORS:
+            self.assertIn(m["url"], block, f"注入块缺少统一配置里的镜像 {m['url']}")
+        self.assertIn("__ZP_CONNECTIONS__=24;", block)
+        # __ZP_MIRRORS__ 必须是可解析的 JSON 数组
+        m = re.search(r"__ZP_MIRRORS__=(\[.*?\]);", block)
+        self.assertIsNotNone(m, "注入块缺少 __ZP_MIRRORS__ 常量")
+        arr = json.loads(m.group(1))
+        self.assertEqual([x["url"] for x in arr], [x["url"] for x in gh.GITHUB_MIRRORS])
+
+    def test_explicit_mirror_keeps_single_candidate_and_no_builtin_brand(self):
+        """显式 --mirror 是「只用这一个镜像」的兼容语义，不能再夹带内置镜像。"""
+        self.assertTrue(quiet(zp.process_update_mirror, self.asar, False, False,
+                              mirror="https://mirror.example.com"))
+        blob = self.main_blob()
+        self.assertNotIn(b"gh-proxy.com", blob)
+        m = re.search(rb"__ZP_MIRRORS__=(\[.*?\]);", blob)
+        self.assertIsNotNone(m)
+        arr = json.loads(m.group(1).decode())
+        self.assertEqual(len(arr), 1)
+        self.assertEqual(arr[0]["url"], "https://mirror.example.com/")
+
+    def test_connections_are_clamped_and_invalid_rejected(self):
+        self.assertEqual(zp._normalize_connections(None), 24)
+        self.assertEqual(zp._normalize_connections(""), 24)
+        self.assertEqual(zp._normalize_connections("  "), 24)
+        self.assertEqual(zp._normalize_connections(16), 16)
+        self.assertEqual(zp._normalize_connections(32), 32)
+        self.assertEqual(zp._normalize_connections(99), 32)
+        self.assertEqual(zp._normalize_connections(3), 16)
+        with self.assertRaises(ValueError):
+            zp._normalize_connections("abc")
+        self.assertTrue(quiet(zp.process_update_mirror, self.asar, False, False,
+                              connections=99))
+        self.assertIn(b"__ZP_CONNECTIONS__=32;", self.main_blob())
+        # 非法连接数：拒绝且不改文件
+        before = self.main_blob()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertFalse(zp.process_update_mirror(self.asar, False, False,
+                                                      connections="abc"))
+        self.assertIn("[!]", out.getvalue())
+        self.assertEqual(self.main_blob(), before)
+
+    def test_connections_is_real_cli_option(self):
+        r = subprocess.run([sys.executable, str(zp.__file__), "--help"],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("--connections", r.stdout)
+
+    def test_updater_and_logger_alias_detection(self):
+        self.assertEqual(zp._detect_updater_alias(b"var{autoUpdater:Ie}=Ik"), "Ie")
+        self.assertEqual(zp._detect_updater_alias(b"var{autoUpdater:Zx}=Q"), "Zx")
+        self.assertEqual(zp._detect_updater_alias(b"no updater here"), "Ie")
+        sample = b'var b={debug:i((...t)=>{}, "debug"),info:i((...t)=>{},"info")}'
+        self.assertEqual(zp._detect_logger_alias(sample), "b")
+        sample2 = b'let q={debug:i((...t)=>{},"debug"),info:i((...t)=>{},"info")}'
+        self.assertEqual(zp._detect_logger_alias(sample2), "q")
+
+    def test_apply_uses_detected_aliases_and_disables_differential(self):
+        self.assertTrue(quiet(zp.process_update_mirror, self.asar, False, False))
+        blob = self.main_blob().decode("utf-8")
+        self.assertNotIn("__ZP_UPDATER__", blob, "占位符必须被替换掉")
+        self.assertNotIn("__ZP_LOGGER__", blob, "占位符必须被替换掉")
+        self.assertIn("disableDifferentialDownload = true", blob)
+        self.assertIn("install(Ie)", blob)
+        self.assertIn("b.info(line)", blob)
+
+    def test_generated_block_passes_node_syntax_check(self):
+        node = shutil.which("node") or shutil.which("node.exe")
+        if not node:
+            self.skipTest("本机没有 node，跳过注入块语法校验")
+        code = zp._update_mirror_block(zp.DEFAULT_UPDATE_MIRROR)
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "block.mjs"
+            f.write_bytes(code)
+            r = subprocess.run([node, "--check", str(f)], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, f"生成的注入块语法错误：{r.stderr[:400]}")
+
+    def test_downloader_smoke_via_node(self):
+        """行为级冒烟：用本地 HTTP 服务器真跑测速/分块/切换/校验/取消。"""
+        node = shutil.which("node") or shutil.which("node.exe")
+        smoke = _HERE / "update_downloader_smoke.mjs"
+        if not node:
+            self.skipTest("本机没有 node，跳过下载器冒烟测试")
+        if not smoke.is_file():
+            self.skipTest("未找到 update_downloader_smoke.mjs")
+
+        def block(name, *, mirrors, connections):
+            blk = zp._update_mirror_block("http://mirror-good.test/",
+                                          mirrors=mirrors, connections=connections)
+            blk = blk.replace(b"/*zp:begin:zcode-update-mirror*/", b"")
+            blk = blk.replace(b"/*zp:end:zcode-update-mirror*/", b"")
+            p = self.tmp / name
+            p.write_bytes(blk)
+            return str(p)
+
+        args = [
+            block("mixed.mjs", mirrors=[
+                {"name": "good", "url": "http://mirror-good.test/"},
+                {"name": "slowprobe", "url": "http://mirror-slowprobe.test/"},
+                {"name": "html", "url": "http://mirror-html.test/"},
+                {"name": "dead", "url": "http://mirror-dead.test/"},
+            ], connections=16),
+            block("failover.mjs", mirrors=[
+                {"name": "corrupt", "url": "http://mirror-corrupt.test/"},
+                {"name": "good-delayed", "url": "http://mirror-good-delayed.test/"},
+            ], connections=16),
+            block("dead.mjs", mirrors=[
+                {"name": "dead", "url": "http://mirror-dead.test/"},
+                {"name": "html", "url": "http://mirror-html.test/"},
+            ], connections=16),
+            block("slow.mjs", mirrors=[
+                {"name": "slow", "url": "http://mirror-slow.test/"},
+            ], connections=16),
+            block("clamp32.mjs", mirrors=[
+                {"name": "good", "url": "http://mirror-good.test/"},
+            ], connections=99),
+            block("clamp16.mjs", mirrors=[
+                {"name": "good", "url": "http://mirror-good.test/"},
+            ], connections=3),
+        ]
+        r = subprocess.run([node, str(smoke), *args], capture_output=True,
+                           text=True, timeout=180)
+        self.assertEqual(r.returncode, 0,
+                         f"下载器冒烟失败：\n{r.stdout}\n{r.stderr}")
+        self.assertIn("update downloader smoke OK", r.stdout)
+
+
+
+
+class TestGithubDownloadModule(unittest.TestCase):
+    """github_download.py：本地 HTTP 服务器验证测速选优/分块合并/失败切换/单流兜底。
+
+    ⚠️ 本地 URL 不是 GitHub release 地址，但显式传了 mirrors 时仍走整套镜像逻辑
+    （`download_file` 只在 mirrors 为 None 且非 GitHub 地址时才直连）。这里让每个
+    本地服务器同时充当一个「镜像」：镜像前缀 + 原始 URL 拼出的路径服务器不关心，
+    只看请求头 Range 与返回体。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        import github_download as gh
+        cls.gh = gh
+        cls.payload = bytes(range(256)) * 4096 + b"tail!"   # ~1MB，多分块
+
+    def _make_tempdir(self):
+        d = tempfile.TemporaryDirectory(prefix="ghdl-", ignore_cleanup_errors=True)
+        self.addCleanup(d.cleanup)
+        return Path(d.name)
+
+    def _start(self, handler_fn):
+        """起一个本地服务器，所有 GET 路径都交给 handler_fn(req, payload)。"""
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+
+        payload = self.payload
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                handler_fn(self, payload)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{port}"
+
+    @staticmethod
+    def _serve_probe_ranges(req, payload):
+        """支持 Range：206 + Content-Range；无 Range 头时 200 全量。"""
+        rng = req.headers.get("Range", "")
+        m = re.match(r"bytes=(\d+)-(\d*)$", rng)
+        if m:
+            start = int(m.group(1))
+            end = int(m.group(2)) if m.group(2) else len(payload) - 1
+            end = min(end, len(payload) - 1)
+            body = payload[start:end + 1]
+            req.send_response(206)
+            req.send_header("Content-Length", str(len(body)))
+            req.send_header("Content-Range", f"bytes {start}-{end}/{len(payload)}")
+            req.send_header("Accept-Ranges", "bytes")
+            req.end_headers()
+            req.wfile.write(body)
+            return
+        req.send_response(200)
+        req.send_header("Content-Length", str(len(payload)))
+        req.end_headers()
+        req.wfile.write(payload)
+
+    def _serve_probe_ok_chunk_fail(self, req, payload):
+        """测速小 Range（≤128KB）正常，分块大 Range 一律 500：模拟「能连通但下载失败」。"""
+        m = re.match(r"bytes=(\d+)-(\d*)", req.headers.get("Range", ""))
+        if m:
+            start = int(m.group(1))
+            end = int(m.group(2)) if m.group(2) else start
+            if end - start + 1 <= 128 * 1024:
+                return self._serve_probe_ranges(req, payload)
+        body = b"chunk boom"
+        req.send_response(500)
+        req.send_header("Content-Length", str(len(body)))
+        req.end_headers()
+        req.wfile.write(body)
+
+    @staticmethod
+    def _serve_full_ignore_range(req, payload):
+        req.send_response(200)
+        req.send_header("Content-Length", str(len(payload)))
+        req.end_headers()
+        req.wfile.write(payload)
+
+    @staticmethod
+    def _serve_error(req, payload):
+        body = b"boom"
+        req.send_response(500)
+        req.send_header("Content-Length", str(len(body)))
+        req.end_headers()
+        req.wfile.write(body)
+
+    def test_mirror_config_is_five_wellformed_entries(self):
+        mirrors = self.gh.GITHUB_MIRRORS
+        self.assertEqual(len(mirrors), 5)
+        for m in mirrors:
+            self.assertTrue(m.get("name"))
+            self.assertTrue(re.match(r"^https?://.+", m["url"]), m)
+            self.assertTrue(m["url"].endswith("/"), m)
+        self.assertEqual(len({m["url"] for m in mirrors}), 5, "镜像 URL 不得重复")
+        self.assertEqual(self.gh.mirror_urls(), [m["url"] for m in mirrors])
+
+    def test_normalize_connections_clamps(self):
+        gh = self.gh
+        self.assertEqual(gh.normalize_connections(None), 24)
+        self.assertEqual(gh.normalize_connections(""), 24)
+        self.assertEqual(gh.normalize_connections(16), 16)
+        self.assertEqual(gh.normalize_connections(32), 32)
+        self.assertEqual(gh.normalize_connections(99), 32)
+        self.assertEqual(gh.normalize_connections(2), 16)
+        self.assertEqual(gh.normalize_connections("abc"), 24)
+
+    def test_download_file_chunked_matches_bytes_and_reports_progress(self):
+        base = self._start(self._serve_probe_ranges)
+        target = "https://github.com/ZCodium-project/ZCodium/releases/latest/download/test.bin"
+        out = self._make_tempdir() / "out.bin"
+        seen = []
+        path = self.gh.download_file(
+            target, out, mirrors=[base + "/"], connections=16,
+            progress=lambda p: seen.append(p), log=lambda *_: None)
+        self.assertEqual(path, out)
+        self.assertEqual(out.read_bytes(), self.payload)
+        self.assertTrue(seen)
+        self.assertEqual(seen[-1]["percent"], 100)
+        self.assertEqual(seen[-1]["transferred"], len(self.payload))
+
+    def test_speed_test_failure_excludes_mirror(self):
+        bad = self._start(self._serve_error)
+        results = self.gh.speed_test_mirrors(
+            "https://github.com/a/b/releases/latest/download/x",
+            [bad + "/"], timeout=3, log=lambda *_: None)
+        self.assertEqual(len(results), 1)
+        self.assertFalse(results[0]["ok"])
+        self.assertTrue(results[0]["error"])
+        with self.assertRaises(self.gh.DownloadError) as cm:
+            self.gh.download_file(
+                "https://github.com/a/b/releases/latest/download/x",
+                self._make_tempdir() / "x.bin", mirrors=[bad + "/"],
+                connections=16, speed_timeout=3, log=lambda *_: None)
+        self.assertIn("所有 GitHub 镜像测速均失败", str(cm.exception))
+
+    def test_download_failure_fails_over_to_next_mirror(self):
+        """测速都能过，但最快那个镜像分块下载 500 → 自动切换下一个镜像成功。"""
+        flaky = self._start(self._serve_probe_ok_chunk_fail)
+
+        def slow_probe(req, payload):
+            # 让 good 镜像测速明显慢于 flaky，确保排序稳定：flaky 先被选中并失败
+            if req.headers.get("Range"):
+                time.sleep(0.06)
+            self._serve_probe_ranges(req, payload)
+
+        good = self._start(slow_probe)
+        target = "https://github.com/ZCodium-project/ZCodium/releases/latest/download/test.bin"
+        out = self._make_tempdir() / "failover.bin"
+        logs = []
+        path = self.gh.download_file(
+            target, out, mirrors=[flaky + "/", good + "/"], connections=16,
+            timeout=10, log=logs.append)
+        self.assertEqual(path, out)
+        self.assertEqual(out.read_bytes(), self.payload)
+        self.assertTrue(any("下载失败" in line for line in logs),
+                        f"日志应记录切换原因：{logs}")
+
+    def test_all_downloads_failing_raises_clear_error(self):
+        flaky = self._start(self._serve_probe_ok_chunk_fail)
+        target = "https://github.com/ZCodium-project/ZCodium/releases/latest/download/test.bin"
+        out = self._make_tempdir() / "allfail.bin"
+        with self.assertRaises(self.gh.DownloadError) as cm:
+            self.gh.download_file(
+                target, out, mirrors=[flaky + "/"], connections=16,
+                timeout=10, log=lambda *_: None)
+        self.assertIn("所有 GitHub 镜像下载均失败", str(cm.exception))
+        self.assertFalse(out.exists())
+
+    def test_single_stream_fallback_when_range_unsupported(self):
+        base = self._start(self._serve_full_ignore_range)
+        target = "https://github.com/ZCodium-project/ZCodium/releases/latest/download/test.bin"
+        out = self._make_tempdir() / "single.bin"
+        seen = []
+        path = self.gh.download_file(
+            target, out, mirrors=[base + "/"], connections=16,
+            progress=lambda p: seen.append(p), log=lambda *_: None)
+        self.assertEqual(path, out)
+        self.assertEqual(out.read_bytes(), self.payload)
+        self.assertEqual(seen[-1]["percent"], 100)

@@ -2,7 +2,7 @@
 
 <p align="left">
   <a href="https://github.com/bludoge305/zcode-toolkit/tree/zcodium-toolkit"><img src="https://img.shields.io/badge/branch-zcodium--toolkit-2ea44f?style=flat-square" alt="Branch"></a>
-  <a href="https://github.com/bludoge305/zcode-toolkit/blob/zcodium-toolkit/CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.6.39-blue.svg?style=flat-square" alt="Version"></a>
+  <a href="https://github.com/bludoge305/zcode-toolkit/blob/zcodium-toolkit/CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.6.45-blue.svg?style=flat-square" alt="Version"></a>
   <img src="https://img.shields.io/badge/python-3.10+-3776AB.svg?style=flat-square&logo=python&logoColor=white" alt="Python">
   <img src="https://img.shields.io/badge/dependencies-0%20(std%20only)-success.svg?style=flat-square" alt="Dependencies">
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg?style=flat-square" alt="Platform">
@@ -24,7 +24,7 @@
 - 🔍 **模型弹窗加宽**：扁平模型列表从 192px 扩到 320px，长模型名不再被省略。
 - ⚡ **设置页模型拉取**：从供应商 `/models` 拉取列表，勾选后自动写入模型配置。
 - 🏷️ **界面显示名替换**：把左下角显示名改成任意 1–40 字符的名字；无参执行则写回 `ZCodium`。
-- 🌐 **更新下载镜像**：客户端「检查更新」与安装包下载统一经 gh-proxy.com 镜像，失败时提示可重试或手动下载。
+- 🌐 **更新下载镜像**：客户端「检查更新」与安装包下载走内置 5 个 GitHub 镜像——下载前并发测速自动选最快，16~32 连接（默认 24）多线程分块下载，失败自动切换下一个镜像，全部失败给出明确错误。
 - 🛡️ **升级无感自愈**：感知客户端升级，退出时由单例看护批量重打补丁并自动拉起客户端。
 
 > [!IMPORTANT]
@@ -202,7 +202,7 @@ GitHub 来源的市场通常落在：
 | 模型弹窗加宽 | `model_width` | 开 | `app.asar` | 扁平模型列表 192px → 320px |
 | 设置页模型拉取 | `model_puller` | 开 | `app.asar` + IPC | 从供应商 `/models` 拉取并批量写入 |
 | 界面显示名称 | `display_name` | 空串 | `app.asar` | 空串 = 强制写回 `ZCodium`；非空 = 改成该名字 |
-| 更新下载镜像 | `update_mirror` | 开 | `app.asar` | 更新与安装包下载走 gh-proxy 镜像 |
+| 更新下载镜像 | `update_mirror` | 开 | `app.asar` | 5 个 GitHub 镜像测速选最快 + 16~32 连接多线程分块下载 |
 
 > 本 fork 已移除「思考档位配置」「思考档位内核补丁」「窗口 ID 缺陷修复」三个模块，
 > 对应命令不再存在（传了会报无法识别的参数）。
@@ -300,27 +300,34 @@ GitHub 来源的市场通常落在：
 ### 9. 更新下载镜像
 
 客户端自带完整更新链路（`electron-updater` 的 generic provider：检测读 `<feed>/latest.yml`，
-下载与安装由 electron-updater 负责，差分失败自动回退全量）。补丁不重写这些逻辑，只在
-`out/main/index.js` 上做两处最小改动：
+安装由 electron-updater 负责）。补丁在 `out/main/index.js` 上做三件事：
 
 1. 把 feed 基址 `https://github.com/<owner>/<repo>/releases/latest/download/` 换成
-   `https://gh-proxy.com/` + 原地址。`latest.yml` 里的下载项是相对路径，electron-updater
-   用 `new URL(relative, baseUrl)` 解析，因此 `latest.yml`、安装包、`.blockmap` 全部跟着走镜像。
-2. 把错误归一化表达式 `let r=t instanceof Error?t.message:String(t)` 包一层，对下载/网络类
+   `<镜像前缀>` + 原地址。`latest.yml` 里的下载项是相对路径，electron-updater
+   用 `new URL(relative, baseUrl)` 解析，因此 `latest.yml`、安装包全部跟着走镜像。
+2. 接管安装包下载为「测速选优 + 多线程分块」：内置 5 个 GitHub 镜像
+   （gh-proxy / ghfast / gh-proxy.org / ghproxy.net / mirror.ghproxy，统一配置在
+   `github_download.py` 的 `GITHUB_MIRRORS`），每次下载前并发测速、自动选最快的可用镜像，
+   用 16~32 个连接（默认 24，`--connections` 可配）做 Range 分块下载，分块原位写入临时文件后
+   原子替换；测速或下载/校验失败自动切换下一个镜像，全部失败时抛出带逐镜像原因的明确错误。
+   同时关闭 electron-updater 的单连接串行差分下载（实测只有 10~20KB/s，是更新下载很慢的根因）。
+3. 把错误归一化表达式 `let r=t instanceof Error?t.message:String(t)` 包一层，对下载/网络类
    错误追加「可重试，或手动到 releases 页下载安装包」。
 
 ```bash
 # 检查
 python "<skill目录>/scripts/zcode_patcher.py" --update-mirror --check
-# 打补丁（默认 gh-proxy.com，可换镜像前缀）
+# 打补丁（默认 5 个内置镜像测速选优，24 连接）
 python "<skill目录>/scripts/zcode_patcher.py" --update-mirror
-python "<skill目录>/scripts/zcode_patcher.py" --update-mirror --mirror https://your-proxy/
+# 只用指定镜像 / 指定连接数（16~32，超界自动夹紧）
+python "<skill目录>/scripts/zcode_patcher.py" --update-mirror --mirror https://your-proxy/ --connections 32
 # 还原（逐字节回到 GitHub 原始地址）
 python "<skill目录>/scripts/zcode_patcher.py" --update-mirror --revert
 ```
 
 只认 `releases/latest/download` 形态：issue、官网等其它 GitHub 链接不动。启动参数
 `--zcode-update-feed-url` 与环境变量 `ZCODE_UPDATE_FEED_URL` 仍是更高优先级的官方覆盖入口。
+运行时环境变量 `ZCODE_UPDATE_CONNECTIONS` 可覆盖连接数（同样夹紧到 16~32）。
 
 ### 10. 升级无感自愈
 
@@ -365,7 +372,7 @@ python "<skill目录>/scripts/zcode_patcher.py" --update-mirror --revert
 | `enhance_prompt` | 布尔 | `true` | 增强提示词按钮 |
 | `model_puller` | 布尔 | `true` | 设置页模型拉取按钮 |
 | `display_name` | 字符串 | `""` | 目标显示名；空串 = 强制写回 `ZCodium` |
-| `update_mirror` | 布尔 | `true` | 更新下载走 gh-proxy 镜像 |
+| `update_mirror` | 布尔 | `true` | 更新下载走 5 个内置 GitHub 镜像（测速选优 + 多线程分块） |
 
 **零配置自动注入**：从没保存过配置时，`sync.py` 会读取 `.zcode-plugin/plugin.json`
 里 `userConfig.*.default` 的默认值（全开），所以装完不需要先打开配置页。
